@@ -17,6 +17,7 @@ use std::alloc::Allocator;
 // https://ianbull.com/posts/rust-custom-allocators/
 // https://www.brochweb.com/blog/post/how-to-create-a-custom-memory-allocator-in-rust/
 // https://os.phil-opp.com/allocator-designs/
+// https://antonz.org/allocators/
 //
 // NOTES:
 // calculate alignment offset with https://doc.rust-lang.org/std/primitive.pointer.html#method.align_offset
