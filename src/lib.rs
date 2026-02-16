@@ -11,7 +11,6 @@
 use allocator_api2::alloc::AllocError;
 #[cfg(not(feature = "nightly"))]
 use allocator_api2::alloc::Allocator;
-use libc::_SC_PAGE_SIZE;
 
 #[cfg(feature = "nightly")]
 use std::alloc::AllocError;
@@ -25,6 +24,10 @@ use std::sync::OnceLock;
 // https://www.brochweb.com/blog/post/how-to-create-a-custom-memory-allocator-in-rust/
 // https://os.phil-opp.com/allocator-designs/
 // https://antonz.org/allocators/
+//
+// ideas for tests:
+// https://lukasatkinson.de/2024/allocator-testing/
+// http://www.inspirel.com/articles/Testing_Allocation_Failures.html
 //
 // NOTES:
 // calculate alignment offset with https://doc.rust-lang.org/std/primitive.pointer.html#method.align_offset
@@ -82,12 +85,7 @@ pub mod static_bump {
 
     impl<const CAPACITY: usize> BumpAllocator<CAPACITY> {
         /// Builds a new bump allocator with the given capacity.
-        ///
-        /// The capacity parameter will not be adhered to strictly. Instead the
-        /// buffer will always contain a multiple of the system's page size, but
-        /// always enough to contain the the given capacity.
-        fn new(capacity: usize) -> Self {
-            let capacity = capacity.next_multiple_of(get_page_size());
+        fn new() -> Self {
             Self {
                 data: [0u8; CAPACITY],
                 offset: 0,
