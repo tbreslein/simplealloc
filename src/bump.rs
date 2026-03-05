@@ -1,0 +1,353 @@
+use super::*;
+use std::{alloc::Layout, cell::UnsafeCell, ptr::NonNull};
+
+// TODO:
+// - wrap mmap into a function that calls virtualalloc on windows
+// - more docs, maybe doc tests?
+
+/// A linear bump allocator with a fixed runtime-size.
+///
+/// ```
+/// use smalloc::bump::BumpAllocator;
+///
+/// #[cfg(not(feature = "nightly"))]
+/// use allocator_api2::alloc::{AllocError, Allocator};
+/// type AVec<T, A> = allocator_api2::vec::Vec<T, A>;
+///
+/// // Construct a new BumpAllocator with a capacity of at least 32 bytes.
+/// // NOTE: the allocated memory is always rounded up to a full memory page.
+/// let allocator = BumpAllocator::new(32);
+///
+/// let mut v: AVec<u64, _> = AVec::new_in(allocator);
+/// v.push(42);
+/// v.push(420);
+///
+/// assert_eq!(v[0], 42);
+/// assert_eq!(v[1], 420);
+/// ```
+///
+/// The two main advantages of using a bump allocator like this are:
+///
+///   - very fast allocations: all backing memory is allocated upon constructing
+///     the allocator. all allocations into the allocator involve just a couple
+///     of simple arithmetic operations, but no syscalls
+///
+///   - instant mass deallocation when resetting the allocator: when using the
+///     allocator's `reset` method, it effectively just resets a pointer. the
+///     old that you wrote to still technically exists, but is now unreachable.
+///
+/// There are also caveats though:
+///
+///   - whenever something that has been allocated into this allocator is
+///     dropped, it is not going to be deallocated; its memory is just
+///     unreachable. thus, any custom `Drop` logic won't fire
+///
+///   - an allocator like this is not thread safe, and thus doesn't implement
+///     neither `Send` nor `Sync`. if you want to use allocators in a threaded
+///     context, you will need to construct a new allocator per thread. it is
+///     absolutely possible to write thread-safe allocators by wrapping the
+///     sensitive bits in some sort of lock, but you need to be very careful
+///     with how and when you are allow the `reset` method to be used.
+///
+/// Speaking of resets, here is an example for how to use that!
+///
+/// ```
+/// use smalloc::bump::BumpAllocator;
+///
+/// #[cfg(not(feature = "nightly"))]
+/// use allocator_api2::alloc::{AllocError, Allocator};
+/// type AVec<T, A> = allocator_api2::vec::Vec<T, A>;
+///
+/// // if you want to be able to reset the allocator, you need to mark it
+/// // mutable, which means that any allocations into this allocator need to
+/// // happen in a nested scope.
+/// let mut allocator = BumpAllocator::new(32);
+///
+/// {
+///     // you cannot allocate into the allocator in a scope that holds a
+///     // mutable reference to it; hence the nested scope.
+///     // with this, the borrow checker comes in very handy, because it makes
+///     // impossible to reset an allocator while anyone is still holding a
+///     // reference to it.
+///
+///     // this vector now holds a shared reference to the allocator, preventing
+///     // use from performing any action that requires a mutable reference
+///     let mut v: AVec<u64, _> = AVec::new_in(&allocator);
+///     v.push(42);
+///     v.push(420);
+///
+///     assert_eq!(v[0], 42);
+///     assert_eq!(v[1], 420);
+/// }
+///
+/// // outside of the scope that we allocated into the allocator, we can now
+/// // reset said allocator
+/// allocator.reset();
+/// ```
+#[derive(Debug)]
+pub struct BumpAllocator {
+    /// In order to pass around shared references to the `BumpAllocator` without
+    /// losing the ability to modify the fields, we wrap those fields that need
+    /// modification into this `UnsafeCell`.
+    inner: UnsafeCell<Inner>,
+
+    /// The pointer to the memory chunk we are managing.
+    base_ptr: *mut libc::c_void,
+
+    /// The maximum capacity for this allocator. This is always a multiple of a
+    /// page size.
+    capacity: usize,
+}
+
+#[derive(Debug, Copy, Clone)]
+struct Inner {
+    offset_ptr: *mut libc::c_void,
+    offset: usize,
+}
+
+unsafe impl Allocator for BumpAllocator {
+    fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        let size = layout.size();
+        let align = layout.align();
+
+        let inner: &mut Inner = unsafe { &mut *self.inner.get() };
+        let current_offset: usize = inner.offset;
+
+        let additional_offset = calc_additional_alignment_offset(inner.offset_ptr.addr(), align);
+        let alloc_start_offset = current_offset.saturating_add(additional_offset);
+        let alloc_end_offset = alloc_start_offset.saturating_add(size);
+
+        if alloc_end_offset > self.capacity || alloc_end_offset == usize::MAX {
+            return Err(AllocError);
+        }
+
+        unsafe {
+            let alloc_start_ptr = inner.offset_ptr.add(additional_offset);
+
+            inner.offset = alloc_end_offset;
+            inner.offset_ptr = alloc_start_ptr.add(size);
+
+            Ok(NonNull::from(std::slice::from_raw_parts(
+                alloc_start_ptr as *const u8,
+                size,
+            )))
+        }
+    }
+
+    unsafe fn deallocate(&self, _: NonNull<u8>, _: Layout) {
+        // No op, because you cannot dealloc from a bump allocator
+    }
+}
+
+impl BumpAllocator {
+    /// Builds a new bump allocator with the given capacity.
+    ///
+    /// The capacity parameter will not be adhered to strictly. Instead the
+    /// buffer will always contain a multiple of the system's page size, but
+    /// always enough to contain the the given capacity.
+    pub fn new(capacity: usize) -> Self {
+        let capacity = capacity.next_multiple_of(get_page_size());
+        assert!(capacity < usize::MAX);
+
+        let base_ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                capacity,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+
+        Self {
+            base_ptr,
+            capacity,
+            inner: UnsafeCell::new(Inner {
+                offset_ptr: base_ptr,
+                offset: 0,
+            }),
+        }
+    }
+
+    pub fn reset(&mut self) {
+        let inner: &mut Inner = unsafe { &mut *self.inner.get() };
+        inner.offset = 0;
+        inner.offset_ptr = self.base_ptr;
+    }
+}
+
+impl Drop for BumpAllocator {
+    fn drop(&mut self) {
+        unsafe { libc::munmap(self.base_ptr, self.capacity) };
+    }
+}
+
+#[cfg(test)]
+impl AllocatorTest for BumpAllocator {
+    fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    fn data(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.base_ptr as *const u8, self.capacity) }
+    }
+
+    fn offset(&self) -> usize {
+        unsafe { (*self.inner.get()).offset }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_small_alloc_success_large_fails() {
+        let mut allocator = BumpAllocator::new(32);
+        let current_offset = allocator.offset();
+        assert_eq!(current_offset, 0, "offset = {:?}", current_offset);
+
+        let elements_per_page = get_page_size() / 8;
+        {
+            let mut v = test_fill_vec_with_3elements(&allocator);
+
+            // the dynamic bump allocator always allocates multiples of a
+            // page size, so we can reserve space for a lot of elements into the
+            // vector.
+            // when allocating for u64, a page (4kB on most systems, though 16kB
+            // on macos), we can fit as many 8B elements as:
+            //   page_size / 8
+            // on macos that would be 2048 elements, on linux it would be 512.
+
+            // we already have a couple of elements allocated for in v,
+            // currently 3. if we know now try to reserve for more items, v will
+            // have to be reallocated, so we "lose" whatever space we had
+            // allocated before. Those first 3*8B = 24B are now lost, as the
+            // pointer for v moves up to the first free space.
+            //
+            // let's look at an example on a machine with 4kB pages.
+            //
+            // note: each `x` represents a byte of allocated space, each dash is
+            // a byte of unallocated space
+            //
+            // before calling `try_reserve_exact`:
+            //
+            // [ xxx | -------------------- ... ]
+            //   ^     ^
+            //   |     unallocated, 4kB - 24B = 4072B remaining
+            //   allocated for v
+            //
+            // after calling `try_reserve_exact`
+            //
+            // [ xxx | xxxxxxxxxxxxxxxxxxxx ... ]
+            //   ^     ^
+            //   |     reallocated v
+            //   unreachable space
+            //
+            // since the space v got reallocated into only has 4072B remaining,
+            // we can only fit 4072 / 8 = 509 elements into it; we lost those
+            // first 3 bytes which would have totalled up to 512 elements.
+            //
+            // note: on macos with 16kB pages, we would land on 16336B of space
+            // that v gets reallocated into, allowing for up to 2042 additional
+            // elements.
+
+            let old_capacity = v.capacity();
+            let maximum_additional_elements = elements_per_page - 2 * old_capacity;
+
+            let x = v.try_reserve_exact(maximum_additional_elements);
+            assert!(x.is_ok(), "{:?}", x);
+
+            for i in 0..v.len() {
+                v[i] = 2;
+            }
+            for i in v.len()..(elements_per_page - old_capacity) {
+                v.push(i as u64);
+            }
+
+            // trying to push another element would now result in a SIGABRT.
+            // v would have to be reallocated into a space of 2 memory pages,
+            // but the allocator itself currently only holds 1 page and it
+            // cannot grow. thus, the allocation fail, and the program crashes.
+            // unfortunately, there is no `try_push` or something like that that
+            // gracefully catches the failed allocation so we would test against
+            // it. i would have to overwrite the abort signal handler just for
+            // this on push, and i didn't feel like doing that.
+            // v.push(1);
+        }
+
+        allocator.reset();
+        assert_eq!(allocator.offset(), 0);
+
+        // after the reset, allocating a new vec and pushing a number should
+        // modify the data such that the first non-zero number is that
+        // number. it's important that the vec we are allocating is the
+        // exact same type we used earlier, because otherwise we might get a
+        // different number of front padded zeroes.
+        {
+            let mut v: AVec<u64, _> = AVec::with_capacity_in(elements_per_page, &allocator);
+            v.push(62);
+
+            let first_non_zero = allocator.data().iter().find(|&&x| x != 0).unwrap();
+            assert_eq!(*first_non_zero, 62);
+        }
+    }
+
+    #[test]
+    fn test_multiple_allocations() {
+        let allocator = BumpAllocator::new(64);
+
+        {
+            let mut v: AVec<u64, _> = AVec::new_in(&allocator);
+            v.push(62);
+
+            let first_non_zero_idx: usize = allocator.data().iter().position(|&x| x != 0).unwrap();
+            assert_eq!(allocator.data()[first_non_zero_idx], 62);
+
+            let mut w: AVec<u64, _> = AVec::new_in(&allocator);
+            w.push(101);
+
+            // NOTE: .position() is always relative to the actualy slice!
+            // so if the slice starts at first_non_zero_idx + 1, when we
+            // check what number is at that spot, we need to add that offset
+            // to the index
+            let second_non_zero_idx: usize = allocator.data()[first_non_zero_idx + 1..]
+                .iter()
+                .position(|&x| x != 0)
+                .unwrap()
+                + first_non_zero_idx
+                + 1;
+
+            assert_eq!(allocator.data()[second_non_zero_idx], 101);
+
+            // ensure that v and w are still intact
+            assert_eq!(v[0], 62);
+            assert_eq!(w[0], 101);
+
+            // pushing a couple more elements should lead to a realloction
+            v.push(63);
+            v.push(64);
+            v.push(65);
+            v.push(66);
+
+            // collect non-zero values in the data, to see the reallocation
+            let non_zero_data: Vec<u8> = allocator
+                .data()
+                .iter()
+                .filter(|&&x| x != 0)
+                .copied()
+                .collect();
+
+            let expected = vec![
+                62, 63, 64, 65,  // pre-reallocation v
+                101, // w
+                62, 63, 64, 65, 66, // post-reallocation v
+            ];
+
+            assert_eq!(non_zero_data, expected);
+        }
+    }
+}
+
+pub mod scratch {}
