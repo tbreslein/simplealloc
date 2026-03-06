@@ -2,9 +2,6 @@ use super::*;
 use std::{alloc::Layout, cell::UnsafeCell, ptr::NonNull};
 
 // TODO:
-// - wrap mmap into a function that calls virtualalloc on windows
-// - figure out whether I need to this to, and why:
-//   https://github.com/rustwasm/wee_alloc/blob/f26c431df6fb6c7df0d6f8e0675471b9c56d8787/wee_alloc/src/imp_unix.rs#L27
 // - similar to wee_alloc, I could wrap my pointers in NonNull as well
 
 /// A linear bump allocator with a fixed runtime-size.
@@ -86,6 +83,13 @@ use std::{alloc::Layout, cell::UnsafeCell, ptr::NonNull};
 /// // reset said allocator
 /// allocator.reset();
 /// ```
+// to align the whole struct to the size of a cache line. this prevents false
+// sharing from this allocator, by making sure that nothing else sits on the
+// same cache line. otherwise, if the allocator shared a cache line with other
+// data that is shared among threads, and those threads write to that piece of
+// data, our cache line with our allocator would need to be invalidated leading
+// to a cache miss in our thread.
+#[repr(align(64))]
 #[derive(Debug)]
 pub struct BumpAllocator {
     /// In order to pass around shared references to the [BumpAllocator] without
@@ -206,13 +210,15 @@ impl BumpAllocator {
 
         #[cfg(windows)]
         let base_ptr = unsafe {
-            use winapi::shared::ntdef::NULL;
-            use winapi::um::{
-                memoryapi::VirtualAlloc,
-                winnt::{MEM_COMMIT, PAGE_READWRITE},
-            };
+            // NOTE: THIS IS UNTESTED
+            use winapi::um;
 
-            VirtualAlloc(NULL, capacity, MEM_COMMIT, PAGE_READWRITE)
+            um::memoryapi::VirtualAlloc(
+                winapi::shared::ntdef::NULL,
+                capacity,
+                um::winnt::MEM_COMMIT,
+                um::winnt::PAGE_READWRITE,
+            )
         };
 
         Ok(Self {
@@ -241,8 +247,8 @@ impl Drop for BumpAllocator {
 
         #[cfg(windows)]
         unsafe {
-            // TODO: https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualfree
-            libc::munmap(self.base_ptr, self.capacity)
+            use winapi::um;
+            um::memoryapi::VirtualFree(self.base_ptr, self.capacity, um::winnt::MEM_RELEASE);
         };
     }
 }
