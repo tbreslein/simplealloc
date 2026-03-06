@@ -100,7 +100,7 @@ pub struct BumpAllocator {
     /// call the [BumpAllocator::reset] method.
     inner: UnsafeCell<Inner>,
 
-    /// The pointer to the memory chunk we are managing.
+    /// the pointer to the memory chunk we are managing.
     base_ptr: *mut libc::c_void,
 
     /// The maximum capacity for this allocator. This is always a multiple of a
@@ -421,4 +421,57 @@ mod tests {
     }
 }
 
-pub mod scratch {}
+pub mod scratch {
+    use super::*;
+
+    #[derive(Debug)]
+    #[repr(align(64))]
+    pub struct ScratchAllocator<'a> {
+        /// The [BumpAllocator] underneath [Self].
+        ref_allocator: &'a BumpAllocator,
+
+        pre_checkpoint: Inner,
+        post_checkpoint: Inner,
+    }
+
+    impl<'a> ScratchAllocator<'a> {
+        pub fn new(ref_allocator: &'a BumpAllocator) -> Result<Self, AllocError> {
+            // get a memory address in the allocator that is 64byte aligned.
+            // use that as the new base_ptr.
+            let ref_inner = unsafe { &mut *ref_allocator.inner.get() };
+            let pre_checkpoint = ref_inner.clone();
+
+            let ref_offset_ptr = ref_inner.offset_ptr;
+            let ref_offset = ref_inner.offset;
+            let required_alignment_offset =
+                calc_additional_alignment_offset(ref_offset_ptr.addr(), 64);
+
+            if ref_offset.saturating_add(required_alignment_offset) > ref_allocator.capacity {
+                return Err(AllocError);
+            }
+
+            ref_inner.offset_ptr = unsafe { ref_inner.offset_ptr.add(required_alignment_offset) };
+            ref_inner.offset += required_alignment_offset;
+
+            Ok(Self {
+                ref_allocator,
+                pre_checkpoint,
+                post_checkpoint: ref_inner.clone(),
+            })
+        }
+
+        pub fn reset(&mut self) {
+            let inner: &mut Inner = unsafe { &mut *self.ref_allocator.get() };
+            inner.offset = 0;
+            inner.offset_ptr = self.base_ptr;
+        }
+    }
+
+    unsafe impl<'a> Allocator for ScratchAllocator<'a> {
+        fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {}
+
+        unsafe fn deallocate(&self, _: NonNull<u8>, _: Layout) {
+            // NOOP
+        }
+    }
+}
