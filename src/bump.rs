@@ -1,9 +1,6 @@
 use super::*;
 use std::{alloc::Layout, cell::UnsafeCell, ptr::NonNull};
 
-// TODO:
-// - similar to wee_alloc, I could wrap my pointers in NonNull as well
-
 /// A linear bump allocator with a fixed runtime-size.
 ///
 /// ```
@@ -221,14 +218,18 @@ impl BumpAllocator {
             )
         };
 
-        Ok(Self {
-            base_ptr,
-            capacity,
-            inner: UnsafeCell::new(Inner {
-                offset_ptr: base_ptr,
-                offset: 0,
-            }),
-        })
+        if base_ptr.is_null() {
+            Err(AllocError)
+        } else {
+            Ok(Self {
+                base_ptr,
+                capacity,
+                inner: UnsafeCell::new(Inner {
+                    offset_ptr: base_ptr,
+                    offset: 0,
+                }),
+            })
+        }
     }
 
     pub fn reset(&mut self) {
