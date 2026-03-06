@@ -3,7 +3,9 @@ use std::{alloc::Layout, cell::UnsafeCell, ptr::NonNull};
 
 // TODO:
 // - wrap mmap into a function that calls virtualalloc on windows
-// - more docs, maybe doc tests?
+// - figure out whether I need to this to, and why:
+//   https://github.com/rustwasm/wee_alloc/blob/f26c431df6fb6c7df0d6f8e0675471b9c56d8787/wee_alloc/src/imp_unix.rs#L27
+// - similar to wee_alloc, I could wrap my pointers in NonNull as well
 
 /// A linear bump allocator with a fixed runtime-size.
 ///
@@ -86,9 +88,15 @@ use std::{alloc::Layout, cell::UnsafeCell, ptr::NonNull};
 /// ```
 #[derive(Debug)]
 pub struct BumpAllocator {
-    /// In order to pass around shared references to the `BumpAllocator` without
+    /// In order to pass around shared references to the [BumpAllocator] without
     /// losing the ability to modify the fields, we wrap those fields that need
-    /// modification into this `UnsafeCell`.
+    /// modification into this [UnsafeCell].
+    ///
+    /// This makes the [BumpAllocator] inherently impossible to be sync, and
+    /// that's a good thing. You could make it sync by using some sort of lock
+    /// instead, but even then you will need to make sure that two different
+    /// threads can only ever allocate into the [BumpAllocator]; no one can ever
+    /// call the [BumpAllocator::reset] method.
     inner: UnsafeCell<Inner>,
 
     /// The pointer to the memory chunk we are managing.
@@ -101,7 +109,11 @@ pub struct BumpAllocator {
 
 #[derive(Debug, Copy, Clone)]
 struct Inner {
+    /// Pointer to where the next allocation my start, sans alignment.
     offset_ptr: *mut libc::c_void,
+
+    /// Number of bytes the [Inner::offset_ptr] is offset from the
+    /// [BumpAllocator::base_ptr].
     offset: usize,
 }
 
@@ -109,19 +121,34 @@ unsafe impl Allocator for BumpAllocator {
     fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
         let size = layout.size();
         let align = layout.align();
-
         let inner: &mut Inner = unsafe { &mut *self.inner.get() };
         let current_offset: usize = inner.offset;
 
+        // calculate the bounds of the next allocation. we are using saturating
+        // adds to ensure that the pointer address cannot overflow.
+        // first, we need to calculate by how much we need to offset the current
+        // offset pointer to align the memory address of the next allocation's
+        // start to the alignment of the layout. CPUs and compilers assume and
+        // optimize under the assumption that memory addresses are aligned,
+        // meaning that the address of a memory chunk is an integer multiple of
+        // the alignment of the data that lives in that chunk.
         let additional_offset = calc_additional_alignment_offset(inner.offset_ptr.addr(), align);
         let alloc_start_offset = current_offset.saturating_add(additional_offset);
         let alloc_end_offset = alloc_start_offset.saturating_add(size);
 
-        if alloc_end_offset > self.capacity || alloc_end_offset == usize::MAX {
+        // since we used saturating_add, the highest the alloc_end_offset could
+        // be is usize::MAX. if that is reached, one of our earlier additions
+        // would have likely overflown, so we return an error here.
+        // since the constructor asserts that the capacity must smaller than
+        // usize::MAX, at most this comparison could turn out to be
+        // `usize::MAX > usize::MAX - 1`, in which case we error out.
+        if alloc_end_offset > self.capacity {
             return Err(AllocError);
         }
 
         unsafe {
+            // now we just need to set all of our state accordingly, and prep
+            // the return value.
             let alloc_start_ptr = inner.offset_ptr.add(additional_offset);
 
             inner.offset = alloc_end_offset;
@@ -145,29 +172,57 @@ impl BumpAllocator {
     /// The capacity parameter will not be adhered to strictly. Instead the
     /// buffer will always contain a multiple of the system's page size, but
     /// always enough to contain the the given capacity.
-    pub fn new(capacity: usize) -> Self {
+    ///
+    /// Panics if `capacity == usize::MAX`.
+    pub fn new(capacity: usize) -> Result<Self, AllocError> {
         let capacity = capacity.next_multiple_of(get_page_size());
         assert!(capacity < usize::MAX);
 
+        #[cfg(unix)]
         let base_ptr = unsafe {
-            libc::mmap(
+            let ptr = libc::mmap(
+                // let the OS decide where to put the memory; mmap can after all
+                // also be used to map to a specific memory region
                 std::ptr::null_mut(),
+                // how much space we want to map
                 capacity,
+                // we inform the kernel that we want the memory region to be
+                // readable and writeable
                 libc::PROT_READ | libc::PROT_WRITE,
+                // we inform the kernel that we want the memory region to be
+                // exclusive to our process, and filled with zeroes
                 libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                // the remaining to are unused when when libc::MAP_ANONYMOUS is set
                 -1,
                 0,
-            )
+            );
+
+            if ptr == libc::MAP_FAILED {
+                return Err(AllocError);
+            }
+
+            ptr
         };
 
-        Self {
+        #[cfg(windows)]
+        let base_ptr = unsafe {
+            use winapi::shared::ntdef::NULL;
+            use winapi::um::{
+                memoryapi::VirtualAlloc,
+                winnt::{MEM_COMMIT, PAGE_READWRITE},
+            };
+
+            VirtualAlloc(NULL, capacity, MEM_COMMIT, PAGE_READWRITE)
+        };
+
+        Ok(Self {
             base_ptr,
             capacity,
             inner: UnsafeCell::new(Inner {
                 offset_ptr: base_ptr,
                 offset: 0,
             }),
-        }
+        })
     }
 
     pub fn reset(&mut self) {
@@ -179,6 +234,7 @@ impl BumpAllocator {
 
 impl Drop for BumpAllocator {
     fn drop(&mut self) {
+        // TODO: on windows, this needs to be something else
         unsafe { libc::munmap(self.base_ptr, self.capacity) };
     }
 }
@@ -204,7 +260,7 @@ mod tests {
 
     #[test]
     fn test_small_alloc_success_large_fails() {
-        let mut allocator = BumpAllocator::new(32);
+        let mut allocator = BumpAllocator::new(32).unwrap();
         let current_offset = allocator.offset();
         assert_eq!(current_offset, 0, "offset = {:?}", current_offset);
 
@@ -296,7 +352,7 @@ mod tests {
 
     #[test]
     fn test_multiple_allocations() {
-        let allocator = BumpAllocator::new(64);
+        let allocator = BumpAllocator::new(64).unwrap();
 
         {
             let mut v: AVec<u64, _> = AVec::new_in(&allocator);
