@@ -234,8 +234,16 @@ impl BumpAllocator {
 
 impl Drop for BumpAllocator {
     fn drop(&mut self) {
-        // TODO: on windows, this needs to be something else
-        unsafe { libc::munmap(self.base_ptr, self.capacity) };
+        #[cfg(unix)]
+        unsafe {
+            libc::munmap(self.base_ptr, self.capacity)
+        };
+
+        #[cfg(windows)]
+        unsafe {
+            // TODO: https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualfree
+            libc::munmap(self.base_ptr, self.capacity)
+        };
     }
 }
 
