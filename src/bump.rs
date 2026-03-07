@@ -12,7 +12,7 @@ use std::{alloc::Layout, cell::UnsafeCell, ptr::NonNull};
 ///
 /// // Construct a new BumpAllocator with a capacity of at least 32 bytes.
 /// // NOTE: the allocated memory is always rounded up to a full memory page.
-/// let allocator = BumpAllocator::new(32);
+/// let allocator = BumpAllocator::new(32).unwrap();
 ///
 /// let mut v: AVec<u64, _> = AVec::new_in(allocator);
 /// v.push(42);
@@ -57,7 +57,7 @@ use std::{alloc::Layout, cell::UnsafeCell, ptr::NonNull};
 /// // if you want to be able to reset the allocator, you need to mark it
 /// // mutable, which means that any allocations into this allocator need to
 /// // happen in a nested scope.
-/// let mut allocator = BumpAllocator::new(32);
+/// let mut allocator = BumpAllocator::new(32).unwrap();
 ///
 /// {
 ///     // you cannot allocate into the allocator in a scope that holds a
@@ -424,6 +424,69 @@ mod tests {
 pub mod scratch {
     use super::*;
 
+    /// A scratch allocator based on this crate's bump allocator.
+    ///
+    /// You can think of a scratch allocator as a small scratch pad type of
+    /// memory that you use in a small scope that allocates into your original
+    /// allocator, but resets it to its state before the scratch was created
+    /// when the scratch is dropped.
+    ///
+    /// This is useful to keep the base allocator a bit more clean and lean,
+    /// because you can create several small checkpoints to reset it to, but
+    /// still have all of its upsides.
+    ///
+    /// NOTE: scratch allocators are inherintly unsafe, hence why I marked the
+    /// constructor unsafe. The reason for this is that creating the scratch
+    /// does not stop you from interacting with the original allocator.
+    /// Whenever you create a scratch allocator, you need to make sure that:
+    ///
+    /// - you don't reset the underlying allocator
+    /// - you don't allocate new data into the underlying allocator
+    /// - you don't trigger any reallocations of objects that have been
+    ///   allocated into the underlying allocator
+    ///
+    /// # Usage
+    ///
+    /// ```
+    /// use smalloc::bump::BumpAllocator;
+    /// use smalloc::bump::scratch::ScratchAllocator;
+    ///
+    /// #[cfg(not(feature = "nightly"))]
+    /// use allocator_api2::alloc::{AllocError, Allocator};
+    /// type AVec<T, A> = allocator_api2::vec::Vec<T, A>;
+    ///
+    /// // Construct a new BumpAllocator with a capacity of at least 32 bytes.
+    /// let bump_allocator = BumpAllocator::new(32).unwrap();
+    ///
+    /// let mut v: AVec<u64, _> = AVec::new_in(bump_allocator);
+    /// v.push(42);
+    /// v.push(420);
+    ///
+    /// assert_eq!(v[0], 42);
+    /// assert_eq!(v[1], 420);
+    ///
+    /// {
+    ///     // now let's construct a scratch allocator.
+    ///     // the idea is that this allocator will now allocate into the bump
+    ///     // allocator's buffer, but when the scratch is dropped, the bump's
+    ///     // offset is reset to where it was before the scratch was created.
+    ///     let scratch = unsafe { ScratchAllocator::new(&bump_allocator).unwrap(); }
+    ///
+    ///     let mut w: AVec<u64, _> = AVec::new_in(&scratch);
+    ///     w.push(21);
+    ///     assert_eq!(w[0], 21);
+    ///
+    ///     // v is also still intact
+    ///     assert_eq!(v[0], 42);
+    ///     assert_eq!(v[1], 420);
+    /// }
+    ///
+    /// // now that the scratch is dropped the bump allocator is mostly back to
+    /// // the state it was before. the scratch's data is still in the bump's
+    /// // buffer, but it's unreachabale and is free to be overwritten. feel
+    /// // free to check the test suite for a couple ways you can ensure these
+    /// // properties are held.
+    /// ```
     #[derive(Debug)]
     #[repr(align(64))]
     pub struct ScratchAllocator<'a> {
@@ -435,7 +498,7 @@ pub mod scratch {
     }
 
     impl<'a> ScratchAllocator<'a> {
-        pub fn new(ref_allocator: &'a BumpAllocator) -> Result<Self, AllocError> {
+        pub unsafe fn new(ref_allocator: &'a BumpAllocator) -> Result<Self, AllocError> {
             // get a memory address in the allocator that is 64byte aligned.
             // use that as the new base_ptr.
             let ref_inner = unsafe { &mut *ref_allocator.inner.get() };
@@ -461,17 +524,92 @@ pub mod scratch {
         }
 
         pub fn reset(&mut self) {
-            let inner: &mut Inner = unsafe { &mut *self.ref_allocator.get() };
-            inner.offset = 0;
-            inner.offset_ptr = self.base_ptr;
+            let inner: &mut Inner = unsafe { &mut *self.ref_allocator.inner.get() };
+            *inner = self.post_checkpoint;
         }
     }
 
     unsafe impl<'a> Allocator for ScratchAllocator<'a> {
-        fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {}
+        fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+            self.ref_allocator.allocate(layout)
+        }
 
         unsafe fn deallocate(&self, _: NonNull<u8>, _: Layout) {
             // NOOP
+        }
+    }
+
+    impl<'a> Drop for ScratchAllocator<'a> {
+        fn drop(&mut self) {
+            let inner: &mut Inner = unsafe { &mut *self.ref_allocator.inner.get() };
+            *inner = self.pre_checkpoint;
+        }
+    }
+
+    #[cfg(test)]
+    mod test {
+        use super::*;
+
+        #[test]
+        fn test() {
+            let mut bump_alloc = BumpAllocator::new(128).unwrap();
+
+            // we are going to to set this in a moment to save where the bump
+            // allocator should be soft_reset to after the scratch is dropped.
+            let checkpoint_offset: usize;
+            {
+                let mut v: AVec<usize, _> = AVec::with_capacity_in(4, &bump_alloc);
+                v.push(1);
+                v.push(2);
+                v.push(3);
+                v.push(4);
+                let test: Vec<u8> = bump_alloc
+                    .data()
+                    .iter()
+                    .filter(|&&x| x != 0)
+                    .copied()
+                    .collect();
+                assert_eq!(test, vec![1, 2, 3, 4]);
+
+                let mut scratch = unsafe { ScratchAllocator::new(&bump_alloc).unwrap() };
+                checkpoint_offset = scratch.pre_checkpoint.offset;
+                {
+                    let mut w: AVec<usize, _> = AVec::with_capacity_in(8, &scratch);
+                    w.push(11);
+                    w.push(12);
+                    w.push(13);
+                    w.push(14);
+
+                    let test: Vec<u8> = bump_alloc
+                        .data()
+                        .iter()
+                        .filter(|&&x| x != 0)
+                        .copied()
+                        .collect();
+                    assert_eq!(test, vec![1, 2, 3, 4, 11, 12, 13, 14]);
+                }
+
+                scratch.reset();
+                assert_eq!(bump_alloc.offset(), scratch.post_checkpoint.offset);
+
+                {
+                    let mut w: AVec<usize, _> = AVec::with_capacity_in(16, &scratch);
+                    w.push(21);
+                    w.push(22);
+                    w.push(23);
+                    w.push(24);
+
+                    let test: Vec<u8> = bump_alloc
+                        .data()
+                        .iter()
+                        .filter(|&&x| x != 0)
+                        .copied()
+                        .collect();
+                    assert_eq!(test, vec![1, 2, 3, 4, 21, 22, 23, 24]);
+                }
+            }
+            assert_eq!(bump_alloc.offset(), checkpoint_offset);
+            bump_alloc.reset();
         }
     }
 }
