@@ -108,34 +108,6 @@ fn calc_additional_alignment_offset(address: usize, alignment: usize) -> usize {
     (!address + 1) & (alignment - 1)
 }
 
-pub mod scratch {
-    pub mod static_bump {
-        // just a static slab of memory that you can allocate into.
-        // size needs to be known at compile time.
-        // scratch allocator based on the static bump allocator
-        // TODO
-    }
-
-    pub mod dynamic_bump {
-        // similar to the static_bump allocator, but the size of the buffer
-        // can be passed at runtime. scratch allocator based on the dynamic
-        // bump allocator
-        // TODO
-    }
-
-    pub mod arena {
-        // based on the arena, the scratch arena takes a reference to a given
-        // arena and creates a "checkpoint" from which on allocations into the
-        // scratch arena happen. when this allocator is freed, it resets the
-        // underlying arenas head to the checkpoint so that it can reuse the
-        // memory in front of the head. this is allocator is particularly useful
-        // for small throw-away allocations that you won't be reusing within
-        // the current frame, but you also don't want invalidate the pointers to
-        // your original arena or allocate a completely new arena.
-        // TODO
-    }
-}
-
 /// small function for testing purposes, to prepare and fill a vector alongside
 /// some sanity checks.
 #[cfg(test)]

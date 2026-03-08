@@ -458,7 +458,7 @@ pub mod scratch {
     /// // Construct a new BumpAllocator with a capacity of at least 32 bytes.
     /// let bump_allocator = BumpAllocator::new(32).unwrap();
     ///
-    /// let mut v: AVec<u64, _> = AVec::new_in(bump_allocator);
+    /// let mut v: AVec<u64, _> = AVec::new_in(&bump_allocator);
     /// v.push(42);
     /// v.push(420);
     ///
@@ -470,7 +470,7 @@ pub mod scratch {
     ///     // the idea is that this allocator will now allocate into the bump
     ///     // allocator's buffer, but when the scratch is dropped, the bump's
     ///     // offset is reset to where it was before the scratch was created.
-    ///     let scratch = unsafe { ScratchAllocator::new(&bump_allocator).unwrap(); }
+    ///     let scratch = unsafe { ScratchAllocator::new(&bump_allocator).unwrap() };
     ///
     ///     let mut w: AVec<u64, _> = AVec::new_in(&scratch);
     ///     w.push(21);
