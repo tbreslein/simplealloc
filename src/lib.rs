@@ -17,34 +17,24 @@ type AVec<T, A> = allocator_api2::vec::Vec<T, A>;
 #[cfg(feature = "nightly")]
 use std::alloc::{AllocError, Allocator};
 
-use std::sync::OnceLock;
-
 // pub mod static_bump;
 pub mod arena;
 pub mod bump;
 
-// REFERENCES:
-// https://doc.rust-lang.org/std/ptr/index.html
-// https://ianbull.com/posts/rust-custom-allocators/
+// TODO:
+// - maybe PAGE_SIZE as a OnceLock is overkill. it's probably enough to just
+//   expose the function that returns you the page size in bytes?
+// - make AllocatorTest a trait that I actually want to expose that all smalloc
+//   allocators should adhere to
+// - implement the arena and arena scratch
+
+// Here's a collection of links used as references and learned a lot from:
 // https://www.brochweb.com/blog/post/how-to-create-a-custom-memory-allocator-in-rust/
 // https://os.phil-opp.com/allocator-designs/
 // https://antonz.org/allocators/
-//
-// ideas for tests:
-// https://lukasatkinson.de/2024/allocator-testing/
-// http://www.inspirel.com/articles/Testing_Allocation_Failures.html
-//
-// NOTES:
-// calculate alignment offset with https://doc.rust-lang.org/std/primitive.pointer.html#method.align_offset
-//
-// alternative impl for bump allocators
-// bump allocators could just be a thin wrapper around a pointer, so that we
-// don't have to chase two pointers whenever we pass around a reference to the
-// allocator; similar to how i would do dynamic arrays in C, but the ref would
-// just point to the beginning of the header.
 
 // TODO: maybe this is overkill
-static PAGE_SIZE: OnceLock<usize> = OnceLock::new();
+static PAGE_SIZE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
 
 fn get_page_size() -> usize {
     *PAGE_SIZE.get_or_init(|| {
