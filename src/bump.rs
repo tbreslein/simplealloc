@@ -12,7 +12,7 @@ use std::{alloc::Layout, cell::UnsafeCell, ptr::NonNull};
 ///
 /// // Construct a new BumpAllocator with a capacity of at least 32 bytes.
 /// // NOTE: the allocated memory is always rounded up to a full memory page.
-/// let allocator = BumpAllocator::new(32).unwrap();
+/// let allocator = BumpAllocator::new_with_bytes(32).unwrap();
 ///
 /// let mut v: AVec<u64, _> = AVec::new_in(allocator);
 /// v.push(42);
@@ -57,7 +57,7 @@ use std::{alloc::Layout, cell::UnsafeCell, ptr::NonNull};
 /// // if you want to be able to reset the allocator, you need to mark it
 /// // mutable, which means that any allocations into this allocator need to
 /// // happen in a nested scope.
-/// let mut allocator = BumpAllocator::new(32).unwrap();
+/// let mut allocator = BumpAllocator::new_with_pages(1).unwrap();
 ///
 /// {
 ///     // you cannot allocate into the allocator in a scope that holds a
@@ -120,34 +120,12 @@ struct Inner {
 
 unsafe impl Allocator for BumpAllocator {
     fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        let (additional_offset, alloc_end_offset) = self.try_fit(layout)?;
         let size = layout.size();
-        let align = layout.align();
-        let inner: &mut Inner = unsafe { &mut *self.inner.get() };
-        let current_offset: usize = inner.offset;
-
-        // calculate the bounds of the next allocation. we are using saturating
-        // adds to ensure that the pointer address cannot overflow.
-        // first, we need to calculate by how much we need to offset the current
-        // offset pointer to align the memory address of the next allocation's
-        // start to the alignment of the layout. CPUs and compilers assume and
-        // optimize under the assumption that memory addresses are aligned,
-        // meaning that the address of a memory chunk is an integer multiple of
-        // the alignment of the data that lives in that chunk.
-        let additional_offset = calc_additional_alignment_offset(inner.offset_ptr.addr(), align);
-        let alloc_start_offset = current_offset.saturating_add(additional_offset);
-        let alloc_end_offset = alloc_start_offset.saturating_add(size);
-
-        // since we used saturating_add, the highest the alloc_end_offset could
-        // be is usize::MAX. if that is reached, one of our earlier additions
-        // would have likely overflown, so we return an error here.
-        // since the constructor asserts that the capacity must smaller than
-        // usize::MAX, at most this comparison could turn out to be
-        // `usize::MAX > usize::MAX - 1`, in which case we error out.
-        if alloc_end_offset > self.capacity {
-            return Err(AllocError);
-        }
 
         unsafe {
+            let inner: &mut Inner = &mut *self.inner.get();
+
             // now we just need to set all of our state accordingly, and prep
             // the return value.
             let alloc_start_ptr = inner.offset_ptr.add(additional_offset);
@@ -168,6 +146,14 @@ unsafe impl Allocator for BumpAllocator {
 }
 
 impl BumpAllocator {
+    /// Builds a new bump allocator allocating the given number of memory pages.
+    ///
+    /// Panics if the resulting `capacity == usize::MAX`.
+    pub fn new_with_pages(n_pages: usize) -> Result<Self, AllocError> {
+        let bytes = get_page_size() * n_pages;
+        Self::new_with_bytes(bytes)
+    }
+
     /// Builds a new bump allocator with the given capacity.
     ///
     /// The capacity parameter will not be adhered to strictly. Instead the
@@ -175,8 +161,13 @@ impl BumpAllocator {
     /// always enough to contain the the given capacity.
     ///
     /// Panics if `capacity == usize::MAX`.
-    pub fn new(capacity: usize) -> Result<Self, AllocError> {
-        let capacity = capacity.next_multiple_of(get_page_size());
+    pub fn new_with_bytes(capacity: usize) -> Result<Self, AllocError> {
+        let page_size = get_page_size();
+        let capacity = if capacity.is_multiple_of(page_size) {
+            capacity
+        } else {
+            capacity.next_multiple_of(get_page_size())
+        };
         assert!(capacity < usize::MAX);
 
         #[cfg(unix)]
@@ -254,16 +245,53 @@ impl Drop for BumpAllocator {
     }
 }
 
-#[cfg(test)]
-impl AllocatorTest for BumpAllocator {
+impl SmallocAllocator for BumpAllocator {
     fn capacity(&self) -> usize {
         self.capacity
     }
 
+    fn try_fit(&self, layout: Layout) -> Result<(usize, usize), AllocError> {
+        let size = layout.size();
+        let align = layout.align();
+        let inner: &mut Inner = unsafe { &mut *self.inner.get() };
+        let current_offset: usize = inner.offset;
+
+        // calculate the bounds of the next allocation. we are using saturating
+        // adds to ensure that the pointer address cannot overflow.
+        // first, we need to calculate by how much we need to offset the current
+        // offset pointer to align the memory address of the next allocation's
+        // start to the alignment of the layout. CPUs and compilers assume and
+        // optimize under the assumption that memory addresses are aligned,
+        // meaning that the address of a memory chunk is an integer multiple of
+        // the alignment of the data that lives in that chunk.
+        let additional_offset = calc_additional_alignment_offset(inner.offset_ptr.addr(), align);
+        let alloc_start_offset = current_offset.saturating_add(additional_offset);
+        let alloc_end_offset = alloc_start_offset.saturating_add(size);
+
+        // since we used saturating_add, the highest the alloc_end_offset could
+        // be is usize::MAX. if that is reached, one of our earlier additions
+        // would have likely overflown, so we return an error here.
+        // since the constructor asserts that the capacity must smaller than
+        // usize::MAX, at most this comparison could turn out to be
+        // `usize::MAX > usize::MAX - 1`, in which case we error out.
+        if alloc_end_offset > self.capacity {
+            Err(AllocError)
+        } else {
+            Ok((additional_offset, alloc_end_offset))
+        }
+    }
+
+    #[cfg(test)]
     fn data(&self) -> &[u8] {
         unsafe { std::slice::from_raw_parts(self.base_ptr as *const u8, self.capacity) }
     }
 
+    #[cfg(test)]
+    fn non_zero_data_vec(&self) -> Vec<u8> {
+        self.data().iter().filter(|&&x| x != 0).copied().collect()
+    }
+
+    #[cfg(test)]
     fn offset(&self) -> usize {
         unsafe { (*self.inner.get()).offset }
     }
@@ -275,7 +303,7 @@ mod tests {
 
     #[test]
     fn test_small_alloc_success_large_fails() {
-        let mut allocator = BumpAllocator::new(32).unwrap();
+        let mut allocator = BumpAllocator::new_with_bytes(32).unwrap();
         let current_offset = allocator.offset();
         assert_eq!(current_offset, 0, "offset = {:?}", current_offset);
 
@@ -367,7 +395,7 @@ mod tests {
 
     #[test]
     fn test_multiple_allocations() {
-        let allocator = BumpAllocator::new(64).unwrap();
+        let allocator = BumpAllocator::new_with_bytes(64).unwrap();
 
         {
             let mut v: AVec<u64, _> = AVec::new_in(&allocator);
@@ -403,12 +431,7 @@ mod tests {
             v.push(66);
 
             // collect non-zero values in the data, to see the reallocation
-            let non_zero_data: Vec<u8> = allocator
-                .data()
-                .iter()
-                .filter(|&&x| x != 0)
-                .copied()
-                .collect();
+            let non_zero_data: Vec<u8> = allocator.non_zero_data_vec();
 
             let expected = vec![
                 62, 63, 64, 65,  // pre-reallocation v
@@ -455,8 +478,8 @@ pub mod scratch {
     /// use allocator_api2::alloc::{AllocError, Allocator};
     /// type AVec<T, A> = allocator_api2::vec::Vec<T, A>;
     ///
-    /// // Construct a new BumpAllocator with a capacity of at least 32 bytes.
-    /// let bump_allocator = BumpAllocator::new(32).unwrap();
+    /// // Construct a new BumpAllocator with 2 memory pages of capacity
+    /// let bump_allocator = BumpAllocator::new_with_pages(2).unwrap();
     ///
     /// let mut v: AVec<u64, _> = AVec::new_in(&bump_allocator);
     /// v.push(42);
@@ -552,7 +575,7 @@ pub mod scratch {
 
         #[test]
         fn test() {
-            let mut bump_alloc = BumpAllocator::new(128).unwrap();
+            let mut bump_alloc = BumpAllocator::new_with_bytes(128).unwrap();
 
             // we are going to to set this in a moment to save where the bump
             // allocator should be soft_reset to after the scratch is dropped.
@@ -563,12 +586,7 @@ pub mod scratch {
                 v.push(2);
                 v.push(3);
                 v.push(4);
-                let test: Vec<u8> = bump_alloc
-                    .data()
-                    .iter()
-                    .filter(|&&x| x != 0)
-                    .copied()
-                    .collect();
+                let test: Vec<u8> = bump_alloc.non_zero_data_vec();
                 assert_eq!(test, vec![1, 2, 3, 4]);
 
                 let mut scratch = unsafe { ScratchAllocator::new(&bump_alloc).unwrap() };
@@ -580,12 +598,7 @@ pub mod scratch {
                     w.push(13);
                     w.push(14);
 
-                    let test: Vec<u8> = bump_alloc
-                        .data()
-                        .iter()
-                        .filter(|&&x| x != 0)
-                        .copied()
-                        .collect();
+                    let test: Vec<u8> = bump_alloc.non_zero_data_vec();
                     assert_eq!(test, vec![1, 2, 3, 4, 11, 12, 13, 14]);
                 }
 
@@ -599,12 +612,7 @@ pub mod scratch {
                     w.push(23);
                     w.push(24);
 
-                    let test: Vec<u8> = bump_alloc
-                        .data()
-                        .iter()
-                        .filter(|&&x| x != 0)
-                        .copied()
-                        .collect();
+                    let test: Vec<u8> = bump_alloc.non_zero_data_vec();
                     assert_eq!(test, vec![1, 2, 3, 4, 21, 22, 23, 24]);
                 }
             }

@@ -14,6 +14,7 @@ use allocator_api2::alloc::{AllocError, Allocator};
 #[cfg(all(not(feature = "nightly"), test))]
 type AVec<T, A> = allocator_api2::vec::Vec<T, A>;
 
+use std::alloc::Layout;
 #[cfg(feature = "nightly")]
 use std::alloc::{AllocError, Allocator};
 
@@ -63,11 +64,33 @@ fn get_page_size() -> usize {
     })
 }
 
-#[cfg(test)]
-#[allow(dead_code)]
-trait AllocatorTest {
+pub(crate) trait SmallocAllocator {
+    /// return the capacity limit for the allocator
     fn capacity(&self) -> usize;
+
+    /// try fitting the layout in the allocator, and return the alignment offset
+    /// and the allocation end offset if it does fit.
+    ///
+    /// otherwise, return an [AllocError].
+    fn try_fit(&self, layout: Layout) -> Result<(usize, usize), AllocError>;
+
+    /// return a slice to the allocator's current data region. if the allocator
+    /// manages multiple chunks of memory, the method returns a slice to
+    /// whatever the allocator treats as it's "current" chunk.
+    ///
+    /// this is used for testing and debugging only.
+    #[cfg(test)]
     fn data(&self) -> &[u8];
+
+    /// return a vec over all non-zero elements across the whole allocator's
+    /// data.
+    ///
+    /// this is used for testing and debugging only.
+    #[cfg(test)]
+    fn non_zero_data_vec(&self) -> Vec<u8>;
+
+    /// return the offset in the allocator's "current" data region.
+    #[cfg(test)]
     fn offset(&self) -> usize;
 }
 
@@ -101,7 +124,7 @@ fn calc_additional_alignment_offset(address: usize, alignment: usize) -> usize {
 /// small function for testing purposes, to prepare and fill a vector alongside
 /// some sanity checks.
 #[cfg(test)]
-fn test_fill_vec_with_3elements<A: Allocator + AllocatorTest>(allocator: &A) -> AVec<u64, &A> {
+fn test_fill_vec_with_3elements<A: Allocator + SmallocAllocator>(allocator: &A) -> AVec<u64, &A> {
     let mut v: AVec<u64, _> = AVec::new_in(allocator);
     let layout = std::alloc::Layout::for_value(&v);
 
