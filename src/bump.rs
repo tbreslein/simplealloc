@@ -120,24 +120,8 @@ struct Inner {
 
 unsafe impl Allocator for BumpAllocator {
     fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
-        let (additional_offset, alloc_end_offset) = self.try_fit(layout)?;
-        let size = layout.size();
-
-        unsafe {
-            let inner: &mut Inner = &mut *self.inner.get();
-
-            // now we just need to set all of our state accordingly, and prep
-            // the return value.
-            let alloc_start_ptr = inner.offset_ptr.add(additional_offset);
-
-            inner.offset = alloc_end_offset;
-            inner.offset_ptr = alloc_start_ptr.add(size);
-
-            Ok(NonNull::from(std::slice::from_raw_parts(
-                alloc_start_ptr as *const u8,
-                size,
-            )))
-        }
+        let additional_offset = self.try_calc_alignment_offset(layout)?;
+        Ok(unsafe { self.allocate_into_chunk(additional_offset, layout.size()) })
     }
 
     unsafe fn deallocate(&self, _: NonNull<u8>, _: Layout) {
@@ -250,7 +234,7 @@ impl SmallocAllocator for BumpAllocator {
         self.capacity
     }
 
-    fn try_fit(&self, layout: Layout) -> Result<(usize, usize), AllocError> {
+    fn try_calc_alignment_offset(&self, layout: Layout) -> Result<usize, AllocError> {
         let size = layout.size();
         let align = layout.align();
         let inner: &mut Inner = unsafe { &mut *self.inner.get() };
@@ -277,7 +261,24 @@ impl SmallocAllocator for BumpAllocator {
         if alloc_end_offset > self.capacity {
             Err(AllocError)
         } else {
-            Ok((additional_offset, alloc_end_offset))
+            Ok(additional_offset)
+        }
+    }
+
+    unsafe fn allocate_into_chunk(
+        &self,
+        alloc_start_offset: usize,
+        size: usize,
+    ) -> std::ptr::NonNull<[u8]> {
+        unsafe {
+            let inner: &mut Inner = &mut *self.inner.get();
+            let alloc_start_ptr = inner.offset_ptr.add(alloc_start_offset);
+            inner.offset += alloc_start_offset + size;
+            inner.offset_ptr = alloc_start_ptr.add(size);
+            NonNull::from(std::slice::from_raw_parts(
+                alloc_start_ptr as *const u8,
+                size,
+            ))
         }
     }
 

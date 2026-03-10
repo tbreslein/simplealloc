@@ -69,10 +69,20 @@ pub(crate) trait SmallocAllocator {
     fn capacity(&self) -> usize;
 
     /// try fitting the layout in the allocator, and return the alignment offset
-    /// and the allocation end offset if it does fit.
+    /// needed for this allocation.
     ///
-    /// otherwise, return an [AllocError].
-    fn try_fit(&self, layout: Layout) -> Result<(usize, usize), AllocError>;
+    /// if this allocation won't fit, return an [AllocError].
+    fn try_calc_alignment_offset(&self, layout: Layout) -> Result<usize, AllocError>;
+
+    /// allocate into internal memory chunk. this method assumes that you have
+    /// already made sure that this allocation will succeed, i.e. that your
+    /// managed chunk has enough space and that your memory addresses don't
+    /// overflow.
+    unsafe fn allocate_into_chunk(
+        &self,
+        alloc_start_offset: usize,
+        size: usize,
+    ) -> std::ptr::NonNull<[u8]>;
 
     /// return a slice to the allocator's current data region. if the allocator
     /// manages multiple chunks of memory, the method returns a slice to
