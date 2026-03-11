@@ -120,8 +120,10 @@ struct Inner {
 
 unsafe impl Allocator for BumpAllocator {
     fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
-        let additional_offset = self.try_calc_alignment_offset(layout)?;
-        Ok(unsafe { self.allocate_into_chunk(additional_offset, layout.size()) })
+        match self.try_calc_alignment_offset(layout) {
+            AlignmentResult::Offset(x) => unsafe { Ok(self.allocate_into_chunk(x, layout.size())) },
+            AlignmentResult::ChunkExhausted | AlignmentResult::Error => Err(AllocError),
+        }
     }
 
     unsafe fn deallocate(&self, _: NonNull<u8>, _: Layout) {
@@ -212,10 +214,8 @@ impl BumpAllocator {
         inner.offset = 0;
         inner.offset_ptr = self.base_ptr;
     }
-}
 
-impl Drop for BumpAllocator {
-    fn drop(&mut self) {
+    pub(crate) fn dealloc(&mut self) {
         #[cfg(unix)]
         unsafe {
             libc::munmap(self.base_ptr, self.capacity)
@@ -229,12 +229,18 @@ impl Drop for BumpAllocator {
     }
 }
 
+impl Drop for BumpAllocator {
+    fn drop(&mut self) {
+        self.dealloc()
+    }
+}
+
 impl SmallocAllocator for BumpAllocator {
     fn capacity(&self) -> usize {
         self.capacity
     }
 
-    fn try_calc_alignment_offset(&self, layout: Layout) -> Result<usize, AllocError> {
+    fn try_calc_alignment_offset(&self, layout: Layout) -> AlignmentResult {
         let size = layout.size();
         let align = layout.align();
         let inner: &mut Inner = unsafe { &mut *self.inner.get() };
@@ -258,10 +264,12 @@ impl SmallocAllocator for BumpAllocator {
         // since the constructor asserts that the capacity must smaller than
         // usize::MAX, at most this comparison could turn out to be
         // `usize::MAX > usize::MAX - 1`, in which case we error out.
-        if alloc_end_offset > self.capacity {
-            Err(AllocError)
+        if alloc_end_offset == usize::MAX {
+            AlignmentResult::Error
+        } else if alloc_end_offset > self.capacity {
+            AlignmentResult::ChunkExhausted
         } else {
-            Ok(additional_offset)
+            AlignmentResult::Offset(additional_offset)
         }
     }
 
@@ -522,11 +530,14 @@ pub mod scratch {
     }
 
     impl<'a> ScratchAllocator<'a> {
+        /// # SAFETY
+        /// ensure that you don't reference or push into the allocator you are
+        /// passing as an argument, while this scratch allocator is in scope.
         pub unsafe fn new(ref_allocator: &'a BumpAllocator) -> Result<Self, AllocError> {
             // get a memory address in the allocator that is 64byte aligned.
             // use that as the new base_ptr.
             let ref_inner = unsafe { &mut *ref_allocator.inner.get() };
-            let pre_checkpoint = ref_inner.clone();
+            let pre_checkpoint = *ref_inner;
 
             let ref_offset_ptr = ref_inner.offset_ptr;
             let ref_offset = ref_inner.offset;
@@ -543,7 +554,7 @@ pub mod scratch {
             Ok(Self {
                 ref_allocator,
                 pre_checkpoint,
-                post_checkpoint: ref_inner.clone(),
+                post_checkpoint: *ref_inner,
             })
         }
 

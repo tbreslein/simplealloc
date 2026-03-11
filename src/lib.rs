@@ -64,6 +64,12 @@ fn get_page_size() -> usize {
     })
 }
 
+pub(crate) enum AlignmentResult {
+    Offset(usize),
+    ChunkExhausted,
+    Error,
+}
+
 pub(crate) trait SmallocAllocator {
     /// return the capacity limit for the allocator
     fn capacity(&self) -> usize;
@@ -72,7 +78,7 @@ pub(crate) trait SmallocAllocator {
     /// needed for this allocation.
     ///
     /// if this allocation won't fit, return an [AllocError].
-    fn try_calc_alignment_offset(&self, layout: Layout) -> Result<usize, AllocError>;
+    fn try_calc_alignment_offset(&self, layout: Layout) -> AlignmentResult;
 
     /// allocate into internal memory chunk. this method assumes that you have
     /// already made sure that this allocation will succeed, i.e. that your
