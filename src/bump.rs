@@ -214,6 +214,16 @@ impl BumpAllocator {
         }
     }
 
+    /// Set the allocator's internal offsets to the beginning of its memory
+    /// chunk.
+    ///
+    /// In effect, this "clears" the allocator such that you can reuse its
+    /// memory without requesting new memory from the OS.
+    ///
+    /// Due to this method requiring a mutable reference to the allocator, this
+    /// method cannot be used while there's still anything holding a reference
+    /// to the arena in the same scope. This is to ensure that we do not create
+    /// dangling pointers leading to illegal memory accesses.
     pub fn reset(&mut self) {
         let inner: &mut Inner = unsafe { &mut *self.inner.get() };
         inner.offset = 0;
@@ -568,6 +578,21 @@ pub mod scratch {
             })
         }
 
+        /// Set the allocator's internal offsets to the beginning of its memory
+        /// chunk.
+        ///
+        /// In effect, this "clears" the allocator such that you can reuse its
+        /// memory without requesting new memory from the OS.
+        ///
+        /// Due to this method requiring a mutable reference to the allocator,
+        /// this method cannot be used while there's still anything holding a
+        /// reference to the arena in the same scope. This is to ensure that we
+        /// do not create dangling pointers leading to illegal memory accesses.
+        ///
+        /// Unlike other `reset` methods, keep in mind that for a scratch
+        /// allocator this resets its state to what it was after constructing
+        /// the scratch itself. This does not further influence the underlying
+        /// allocator.
         pub fn reset(&mut self) {
             let inner: &mut Inner = unsafe { &mut *self.ref_allocator.inner.get() };
             *inner = self.post_checkpoint;

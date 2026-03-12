@@ -11,6 +11,40 @@ use std::{cell::UnsafeCell, ptr::NonNull};
 use super::*;
 use crate::bump::BumpAllocator;
 
+/// A growable arena allocator that forms a linked list of [BumpAllocator]s.
+///
+/// Whenever an allocation does not fit into the current list node, a new node
+/// is allopcated with at least the required size of the new allocation or
+/// double the last node's capacity. This means that, unlike a [BumpAllocator],
+/// this one cannot just run out of memory as easily (you could still run into
+/// allocation failure modes on the OS level obviously).
+///
+/// In terms of advantages, mostly the same apply as for the [BumpAllocator].
+/// The key difference is that arenas are not limited in the amount of total
+/// memory they consume. This is both an advantage (you can just keep throwing
+/// allocations into it) as well as disadvatage (you cannot limit the total
+/// amount of memory it consumes).
+///
+/// ```
+/// use smalloc::arena::ArenaAllocator;
+///
+/// #[cfg(not(feature = "nightly"))]
+/// use allocator_api2::alloc::{AllocError, Allocator};
+/// type AVec<T, A> = allocator_api2::vec::Vec<T, A>;
+///
+/// let mut arena = ArenaAllocator::new().unwrap();
+///
+/// {
+///     let mut v: AVec<u64, _> = AVec::new_in(&arena);
+///     v.push(42);
+///     v.push(420);
+///
+///     assert_eq!(v[0], 42);
+///     assert_eq!(v[1], 420);
+/// }
+///
+/// arena.reset();
+/// ```
 #[repr(align(64))]
 #[derive(Debug)]
 pub struct ArenaAllocator {
@@ -22,13 +56,22 @@ unsafe impl Allocator for ArenaAllocator {
     fn allocate(&self, layout: std::alloc::Layout) -> Result<std::ptr::NonNull<[u8]>, AllocError> {
         unsafe {
             let current: &mut NonNull<Region> = &mut *self.current.get();
-            // TODO: this shouldn't be a loop
+
+            // in case the current Region cannot fit the requested allocation,
+            // we allocate a new region, set that as the current region, and
+            // then we loop around to try allocating again.
             loop {
                 match current.as_ref().try_calc_alignment_offset(layout) {
+                    // the current region has sufficient space, so we can
+                    // allocate into it.
                     AlignmentResult::Offset(x) => {
                         return Ok(current.as_ref().allocate_into_chunk(x, layout.size()));
                     }
 
+                    // the current region does not have sufficient space, so we
+                    // add a new region, set that as the current region, and
+                    // loop back around. this should then run into the the match
+                    // branch for successful allocations.
                     AlignmentResult::ChunkExhausted => {
                         *current = match current.as_ref().next {
                             Some(next) => next,
@@ -47,6 +90,7 @@ unsafe impl Allocator for ArenaAllocator {
                         continue;
                     }
 
+                    // something happened, maybe we ran out of address space?
                     AlignmentResult::Error => return Err(AllocError),
                 }
             }
@@ -59,20 +103,36 @@ unsafe impl Allocator for ArenaAllocator {
 }
 
 impl ArenaAllocator {
+    /// Construct a new arena allocator with at minimum 1 memory page of
+    /// capacity.
+    ///
+    /// This may return an [AllocError] if allocating the first arena region
+    /// failed.
     pub fn new() -> Result<Self, AllocError> {
         Self::new_with_min_pages(1)
     }
 
+    /// Construct a new arena allocator with at minimum `n_pages` memory pages
+    /// of capacity.
+    ///
+    /// This may return an [AllocError] if allocating the first arena region
+    /// failed.
     pub fn new_with_min_pages(n_pages: usize) -> Result<Self, AllocError> {
         let bytes = get_page_size().saturating_mul(n_pages);
         if bytes == usize::MAX {
             panic!(
-                "During BumpAllocator::new_with_pages: page size * n_pages must not reach or exceed usize::MAX"
+                "During BumpAllocator::new_with_pages: page size * n_pages \
+must not reach or exceed usize::MAX"
             );
         }
         Self::new_with_min_bytes(bytes)
     }
 
+    /// Construct a new arena allocator with at minimum `bytes` worth of
+    /// capacity.
+    ///
+    /// This may return an [AllocError] if allocating the first arena region
+    /// failed.
     pub fn new_with_min_bytes(bytes: usize) -> Result<Self, AllocError> {
         let region: NonNull<Region> = Region::new_ptr(bytes)?;
         Ok(Self {
@@ -81,10 +141,27 @@ impl ArenaAllocator {
         })
     }
 
+    /// Deallocate every arena region but the latest one, and set internal
+    /// offsets to the beginning of that region.
+    ///
+    /// In effect, this "clears" the arena such that you can reuse its memory
+    /// without requesting new memory from the OS.
+    ///
+    /// Due to this method requiring a mutable reference to the arena, this
+    /// method cannot be used while there's still anything holding a reference
+    /// to the arena in the same scope. This is to ensure that we do not create
+    /// dangling pointers leading to illegal memory accesses.
     pub fn reset(&mut self) {
         let mut new_head: *mut Region = self.head.as_ptr();
 
         unsafe {
+            // starting at `self.head`, loop through the regions of the arena
+            // until we find a region that does not have `next` set. along the
+            // way, we deallocate the regions we "leave" behind.
+            // once we find a region without a `next`, i.e. we are at the end of
+            // the linked list, we set that node as both the new head and the
+            // current region, and then reset the underlying allocator in that
+            // node.
             loop {
                 match (*new_head).next {
                     Some(p) => {
@@ -108,6 +185,7 @@ impl ArenaAllocator {
         }
     }
 
+    #[inline(always)]
     fn get_current_region(&self) -> NonNull<Region> {
         unsafe { *self.current.get() }
     }
@@ -193,6 +271,11 @@ impl SmallocAllocator for ArenaAllocator {
     }
 }
 
+/// The [ArenaAllocator] is effectively a linked list of managed memory chunks,
+/// and this struct is a node in the list.
+///
+/// This is the work horse of the arena, managing its own piece of memory, and
+/// optionally pointing to the next node.
 #[derive(Debug)]
 struct Region {
     allocator: BumpAllocator,
