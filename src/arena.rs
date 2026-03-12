@@ -23,12 +23,9 @@ unsafe impl Allocator for ArenaAllocator {
         unsafe {
             let current: &mut NonNull<Region> = &mut *self.current.get();
             loop {
-                match current.as_ref().allocator.try_calc_alignment_offset(layout) {
+                match current.as_ref().try_calc_alignment_offset(layout) {
                     AlignmentResult::Offset(x) => {
-                        return Ok(current
-                            .as_ref()
-                            .allocator
-                            .allocate_into_chunk(x, layout.size()));
+                        return Ok(current.as_ref().allocate_into_chunk(x, layout.size()));
                     }
 
                     AlignmentResult::ChunkExhausted => {
@@ -38,7 +35,7 @@ unsafe impl Allocator for ArenaAllocator {
                                 // the 2* is to make sure that this layout
                                 // definitely fits, even with alignment in mind
                                 let new_region_capacity =
-                                    2 * layout.size().max(current.as_ref().allocator.capacity());
+                                    2 * layout.size().max(current.as_ref().get_capacity());
                                 let new_region_ptr = Region::new_ptr(new_region_capacity)?;
 
                                 current.as_mut().next = Some(new_region_ptr);
@@ -61,12 +58,34 @@ unsafe impl Allocator for ArenaAllocator {
 }
 
 impl ArenaAllocator {
+    pub fn new() -> Result<Self, AllocError> {
+        Self::new_with_min_pages(1)
+    }
+
+    pub fn new_with_min_pages(n_pages: usize) -> Result<Self, AllocError> {
+        let bytes = get_page_size().saturating_mul(n_pages);
+        if bytes == usize::MAX {
+            panic!(
+                "During BumpAllocator::new_with_pages: page size * n_pages must not reach or exceed usize::MAX"
+            );
+        }
+        Self::new_with_min_bytes(bytes)
+    }
+
+    pub fn new_with_min_bytes(bytes: usize) -> Result<Self, AllocError> {
+        let region: NonNull<Region> = Region::new_ptr(bytes)?;
+        Ok(Self {
+            head: region,
+            current: region.into(),
+        })
+    }
+
     pub fn reset(&mut self) {
         let mut new_head: *mut Region = self.head.as_ptr();
 
         unsafe {
             loop {
-                match new_head.read().next {
+                match (*new_head).next {
                     Some(p) => {
                         let current = new_head;
                         new_head = p.as_ptr();
@@ -87,11 +106,89 @@ impl ArenaAllocator {
             self.head.as_mut().allocator.reset();
         }
     }
+
+    fn get_current_region(&self) -> NonNull<Region> {
+        unsafe { *self.current.get() }
+    }
+
+    #[cfg(test)]
+    fn get_region_count(&self) -> usize {
+        let mut current_region: *mut Region = self.head.as_ptr();
+        let mut count = 1;
+        unsafe {
+            while let Some(next) = (*current_region).next {
+                current_region = next.as_ptr();
+                count += 1;
+            }
+        }
+        count
+    }
 }
 
 impl Drop for ArenaAllocator {
     fn drop(&mut self) {
         Region::recurse_dealloc(&mut self.head);
+    }
+}
+
+impl SmallocAllocator for ArenaAllocator {
+    fn get_capacity(&self) -> usize {
+        let mut current_region: *mut Region = self.head.as_ptr();
+        let mut cap;
+
+        unsafe {
+            cap = (*current_region).get_capacity();
+            while let Some(next) = (*current_region).next {
+                current_region = next.as_ptr();
+                cap += (*current_region).get_capacity();
+            }
+        }
+
+        cap
+    }
+
+    fn try_calc_alignment_offset(&self, layout: Layout) -> AlignmentResult {
+        unsafe {
+            self.get_current_region()
+                .as_ref()
+                .try_calc_alignment_offset(layout)
+        }
+    }
+
+    unsafe fn allocate_into_chunk(
+        &self,
+        alloc_start_offset: usize,
+        size: usize,
+    ) -> std::ptr::NonNull<[u8]> {
+        unsafe {
+            self.get_current_region()
+                .as_ref()
+                .allocate_into_chunk(alloc_start_offset, size)
+        }
+    }
+
+    #[cfg(test)]
+    fn get_data(&self) -> &[u8] {
+        unsafe { self.get_current_region().as_ref().get_data() }
+    }
+
+    #[cfg(test)]
+    fn get_non_zero_data_vec(&self) -> Vec<u8> {
+        let mut current_region: *mut Region = self.head.as_ptr();
+
+        unsafe {
+            let mut v = (*current_region).get_non_zero_data_vec();
+            while let Some(next) = (*current_region).next {
+                current_region = next.as_ptr();
+                v.extend((*current_region).get_non_zero_data_vec());
+            }
+            v
+        }
+    }
+
+    #[cfg(test)]
+    fn get_offset(&self) -> usize {
+        unsafe { self.get_current_region().as_ref().get_offset() }
     }
 }
 
@@ -134,11 +231,90 @@ impl Region {
     }
 }
 
+impl SmallocAllocator for Region {
+    fn get_capacity(&self) -> usize {
+        self.allocator.get_capacity()
+    }
+
+    fn try_calc_alignment_offset(&self, layout: Layout) -> AlignmentResult {
+        self.allocator.try_calc_alignment_offset(layout)
+    }
+
+    unsafe fn allocate_into_chunk(
+        &self,
+        alloc_start_offset: usize,
+        size: usize,
+    ) -> std::ptr::NonNull<[u8]> {
+        unsafe { self.allocator.allocate_into_chunk(alloc_start_offset, size) }
+    }
+
+    #[cfg(test)]
+    fn get_data(&self) -> &[u8] {
+        self.allocator.get_data()
+    }
+
+    #[cfg(test)]
+    fn get_non_zero_data_vec(&self) -> Vec<u8> {
+        self.allocator.get_non_zero_data_vec()
+    }
+
+    #[cfg(test)]
+    fn get_offset(&self) -> usize {
+        self.allocator.get_offset()
+    }
+}
+
 impl Drop for Region {
     fn drop(&mut self) {
         if let Some(next) = &mut self.next {
             Self::recurse_dealloc(next);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test() {
+        let mut arena = ArenaAllocator::new().unwrap();
+        let page_size = get_page_size();
+        assert_eq!(arena.get_capacity(), page_size);
+        assert_eq!(arena.get_region_count(), 1);
+
+        let elements_per_page = get_page_size() / 8;
+        {
+            // this copy pasted from bump::tests::test_small_alloc_success_large_fails()
+            let mut v = test_fill_vec_with_3elements(&arena);
+            let old_capacity = v.capacity();
+            let maximum_additional_elements = elements_per_page - 2 * old_capacity;
+
+            let x = v.try_reserve_exact(maximum_additional_elements);
+            assert!(x.is_ok(), "{:?}", x);
+
+            for i in 0..v.len() {
+                v[i] = i as u64;
+            }
+            for i in v.len()..(elements_per_page - old_capacity) {
+                v.push(i as u64);
+            }
+            assert_eq!(arena.get_region_count(), 1);
+
+            // the bump allocator test would now fail, because it cannot grow
+            // past it's first region
+            v.push(1);
+            assert_eq!(arena.get_region_count(), 2);
+            // why is it 5?
+            // this is + the 4 * page_size below tells me that the new region
+            // is 4 pages in size
+            assert_eq!(arena.get_capacity(), 5 * page_size);
+        }
+
+        arena.reset();
+        assert_eq!(arena.get_region_count(), 1);
+        // why is this 4?
+        assert_eq!(arena.get_capacity(), 4 * page_size);
     }
 }
 

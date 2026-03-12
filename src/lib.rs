@@ -72,7 +72,7 @@ pub(crate) enum AlignmentResult {
 
 pub(crate) trait SmallocAllocator {
     /// return the capacity limit for the allocator
-    fn capacity(&self) -> usize;
+    fn get_capacity(&self) -> usize;
 
     /// try fitting the layout in the allocator, and return the alignment offset
     /// needed for this allocation.
@@ -96,18 +96,18 @@ pub(crate) trait SmallocAllocator {
     ///
     /// this is used for testing and debugging only.
     #[cfg(test)]
-    fn data(&self) -> &[u8];
+    fn get_data(&self) -> &[u8];
 
     /// return a vec over all non-zero elements across the whole allocator's
     /// data.
     ///
     /// this is used for testing and debugging only.
     #[cfg(test)]
-    fn non_zero_data_vec(&self) -> Vec<u8>;
+    fn get_non_zero_data_vec(&self) -> Vec<u8>;
 
     /// return the offset in the allocator's "current" data region.
     #[cfg(test)]
-    fn offset(&self) -> usize;
+    fn get_offset(&self) -> usize;
 }
 
 /// Starting from the `address`, calculate the offset needed to align it to
@@ -160,7 +160,7 @@ fn test_fill_vec_with_3elements<A: Allocator + SmallocAllocator>(allocator: &A) 
         v.push(n);
     }
 
-    let data = allocator.data();
+    let data = allocator.get_data();
 
     // if there is padding in the beginning of the data, we can measure that
     // by just counting the zeros until we find the first element we
@@ -182,7 +182,7 @@ fn test_fill_vec_with_3elements<A: Allocator + SmallocAllocator>(allocator: &A) 
 
     // now that we reserved for 3 elements, the offset should be at 24 +
     // whatever padding we have in the front
-    let current_offset = allocator.offset();
+    let current_offset = allocator.get_offset();
     assert_eq!(
         current_offset,
         24 + front_padding,

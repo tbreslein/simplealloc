@@ -136,7 +136,12 @@ impl BumpAllocator {
     ///
     /// Panics if the resulting `capacity == usize::MAX`.
     pub fn new_with_pages(n_pages: usize) -> Result<Self, AllocError> {
-        let bytes = get_page_size() * n_pages;
+        let bytes = get_page_size().saturating_mul(n_pages);
+        if bytes == usize::MAX {
+            panic!(
+                "During BumpAllocator::new_with_pages: page size * n_pages must not reach or exceed usize::MAX"
+            );
+        }
         Self::new_with_bytes(bytes)
     }
 
@@ -236,7 +241,7 @@ impl Drop for BumpAllocator {
 }
 
 impl SmallocAllocator for BumpAllocator {
-    fn capacity(&self) -> usize {
+    fn get_capacity(&self) -> usize {
         self.capacity
     }
 
@@ -291,17 +296,21 @@ impl SmallocAllocator for BumpAllocator {
     }
 
     #[cfg(test)]
-    fn data(&self) -> &[u8] {
+    fn get_data(&self) -> &[u8] {
         unsafe { std::slice::from_raw_parts(self.base_ptr as *const u8, self.capacity) }
     }
 
     #[cfg(test)]
-    fn non_zero_data_vec(&self) -> Vec<u8> {
-        self.data().iter().filter(|&&x| x != 0).copied().collect()
+    fn get_non_zero_data_vec(&self) -> Vec<u8> {
+        self.get_data()
+            .iter()
+            .filter(|&&x| x != 0)
+            .copied()
+            .collect()
     }
 
     #[cfg(test)]
-    fn offset(&self) -> usize {
+    fn get_offset(&self) -> usize {
         unsafe { (*self.inner.get()).offset }
     }
 }
@@ -313,7 +322,7 @@ mod tests {
     #[test]
     fn test_small_alloc_success_large_fails() {
         let mut allocator = BumpAllocator::new_with_bytes(32).unwrap();
-        let current_offset = allocator.offset();
+        let current_offset = allocator.get_offset();
         assert_eq!(current_offset, 0, "offset = {:?}", current_offset);
 
         let elements_per_page = get_page_size() / 8;
@@ -386,7 +395,7 @@ mod tests {
         }
 
         allocator.reset();
-        assert_eq!(allocator.offset(), 0);
+        assert_eq!(allocator.get_offset(), 0);
 
         // after the reset, allocating a new vec and pushing a number should
         // modify the data such that the first non-zero number is that
@@ -397,7 +406,7 @@ mod tests {
             let mut v: AVec<u64, _> = AVec::with_capacity_in(elements_per_page, &allocator);
             v.push(62);
 
-            let first_non_zero = allocator.data().iter().find(|&&x| x != 0).unwrap();
+            let first_non_zero = allocator.get_data().iter().find(|&&x| x != 0).unwrap();
             assert_eq!(*first_non_zero, 62);
         }
     }
@@ -410,8 +419,9 @@ mod tests {
             let mut v: AVec<u64, _> = AVec::new_in(&allocator);
             v.push(62);
 
-            let first_non_zero_idx: usize = allocator.data().iter().position(|&x| x != 0).unwrap();
-            assert_eq!(allocator.data()[first_non_zero_idx], 62);
+            let first_non_zero_idx: usize =
+                allocator.get_data().iter().position(|&x| x != 0).unwrap();
+            assert_eq!(allocator.get_data()[first_non_zero_idx], 62);
 
             let mut w: AVec<u64, _> = AVec::new_in(&allocator);
             w.push(101);
@@ -420,14 +430,14 @@ mod tests {
             // so if the slice starts at first_non_zero_idx + 1, when we
             // check what number is at that spot, we need to add that offset
             // to the index
-            let second_non_zero_idx: usize = allocator.data()[first_non_zero_idx + 1..]
+            let second_non_zero_idx: usize = allocator.get_data()[first_non_zero_idx + 1..]
                 .iter()
                 .position(|&x| x != 0)
                 .unwrap()
                 + first_non_zero_idx
                 + 1;
 
-            assert_eq!(allocator.data()[second_non_zero_idx], 101);
+            assert_eq!(allocator.get_data()[second_non_zero_idx], 101);
 
             // ensure that v and w are still intact
             assert_eq!(v[0], 62);
@@ -440,7 +450,7 @@ mod tests {
             v.push(66);
 
             // collect non-zero values in the data, to see the reallocation
-            let non_zero_data: Vec<u8> = allocator.non_zero_data_vec();
+            let non_zero_data: Vec<u8> = allocator.get_non_zero_data_vec();
 
             let expected = vec![
                 62, 63, 64, 65,  // pre-reallocation v
@@ -582,7 +592,7 @@ pub mod scratch {
     }
 
     #[cfg(test)]
-    mod test {
+    mod tests {
         use super::*;
 
         #[test]
@@ -598,7 +608,7 @@ pub mod scratch {
                 v.push(2);
                 v.push(3);
                 v.push(4);
-                let test: Vec<u8> = bump_alloc.non_zero_data_vec();
+                let test: Vec<u8> = bump_alloc.get_non_zero_data_vec();
                 assert_eq!(test, vec![1, 2, 3, 4]);
 
                 let mut scratch = unsafe { ScratchAllocator::new(&bump_alloc).unwrap() };
@@ -610,12 +620,12 @@ pub mod scratch {
                     w.push(13);
                     w.push(14);
 
-                    let test: Vec<u8> = bump_alloc.non_zero_data_vec();
+                    let test: Vec<u8> = bump_alloc.get_non_zero_data_vec();
                     assert_eq!(test, vec![1, 2, 3, 4, 11, 12, 13, 14]);
                 }
 
                 scratch.reset();
-                assert_eq!(bump_alloc.offset(), scratch.post_checkpoint.offset);
+                assert_eq!(bump_alloc.get_offset(), scratch.post_checkpoint.offset);
 
                 {
                     let mut w: AVec<usize, _> = AVec::with_capacity_in(16, &scratch);
@@ -624,11 +634,11 @@ pub mod scratch {
                     w.push(23);
                     w.push(24);
 
-                    let test: Vec<u8> = bump_alloc.non_zero_data_vec();
+                    let test: Vec<u8> = bump_alloc.get_non_zero_data_vec();
                     assert_eq!(test, vec![1, 2, 3, 4, 21, 22, 23, 24]);
                 }
             }
-            assert_eq!(bump_alloc.offset(), checkpoint_offset);
+            assert_eq!(bump_alloc.get_offset(), checkpoint_offset);
             bump_alloc.reset();
         }
     }
