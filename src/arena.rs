@@ -22,6 +22,7 @@ unsafe impl Allocator for ArenaAllocator {
     fn allocate(&self, layout: std::alloc::Layout) -> Result<std::ptr::NonNull<[u8]>, AllocError> {
         unsafe {
             let current: &mut NonNull<Region> = &mut *self.current.get();
+            // TODO: this shouldn't be a loop
             loop {
                 match current.as_ref().try_calc_alignment_offset(layout) {
                     AlignmentResult::Offset(x) => {
@@ -35,7 +36,7 @@ unsafe impl Allocator for ArenaAllocator {
                                 // the 2* is to make sure that this layout
                                 // definitely fits, even with alignment in mind
                                 let new_region_capacity =
-                                    2 * layout.size().max(current.as_ref().get_capacity());
+                                    layout.size().max(2 * current.as_ref().get_capacity());
                                 let new_region_ptr = Region::new_ptr(new_region_capacity)?;
 
                                 current.as_mut().next = Some(new_region_ptr);
@@ -303,18 +304,38 @@ mod tests {
 
             // the bump allocator test would now fail, because it cannot grow
             // past it's first region
-            v.push(1);
+            v.push(v.len() as u64);
             assert_eq!(arena.get_region_count(), 2);
-            // why is it 5?
-            // this is + the 4 * page_size below tells me that the new region
-            // is 4 pages in size
-            assert_eq!(arena.get_capacity(), 5 * page_size);
+
+            // the capacity has now grown to 3 pages, because each time the
+            // arena grows, it takes the max between the size of the layout to
+            // be allocated and double of the last region's capacity. since
+            // vec's grow with a factor of at max 2, it's size will be increased
+            // to at max two pages. but the first region's capacity is a also a
+            // page, so by that metric the new region's capacity must be 2
+            // memory pages as well.
+            // that + the original 1 page capacity obviously adds up to 3 pages.
+            //
+            // note that vec's growing by a factor of 2 is an implementation
+            // detail that isn't garantueed. but I would be very surprised if at
+            // some point in the future it was changed to something larger than
+            // 2.
+            assert_eq!(arena.get_capacity(), 3 * page_size);
+
+            v.push(v.len() as u64);
+            assert_eq!(arena.get_capacity(), 3 * page_size);
+
+            let result: Vec<u64> = Vec::from_iter(v.iter().copied());
+            let expected: Vec<u64> = Vec::from_iter(0u64..(v.len() as u64));
+            assert_eq!(result, expected);
         }
 
         arena.reset();
+        // after the reset, we only keep the largest region, which, as we
+        // discussed earlier, has a capacity of 2 pages
         assert_eq!(arena.get_region_count(), 1);
-        // why is this 4?
-        assert_eq!(arena.get_capacity(), 4 * page_size);
+        assert_eq!(arena.get_capacity(), 2 * page_size);
+        assert_eq!(arena.get_offset(), 0);
     }
 }
 
