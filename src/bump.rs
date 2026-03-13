@@ -529,7 +529,7 @@ pub mod scratch {
     ///     // the idea is that this allocator will now allocate into the bump
     ///     // allocator's buffer, but when the scratch is dropped, the bump's
     ///     // offset is reset to where it was before the scratch was created.
-    ///     let scratch = unsafe { ScratchAllocator::new(&bump_allocator).unwrap() };
+    ///     let scratch = unsafe { ScratchAllocator::new(&bump_allocator) };
     ///
     ///     let mut w: AVec<u64, _> = AVec::new_in(&scratch);
     ///     w.push(21);
@@ -550,38 +550,22 @@ pub mod scratch {
     pub struct ScratchAllocator<'a> {
         /// The [BumpAllocator] underneath [Self].
         ref_allocator: &'a BumpAllocator,
-
-        pre_checkpoint: Inner,
-        post_checkpoint: Inner,
+        checkpoint: Inner,
     }
 
     impl<'a> ScratchAllocator<'a> {
         /// # SAFETY
         /// ensure that you don't reference or push into the allocator you are
         /// passing as an argument, while this scratch allocator is in scope.
-        pub unsafe fn new(ref_allocator: &'a BumpAllocator) -> Result<Self, AllocError> {
+        pub unsafe fn new(ref_allocator: &'a BumpAllocator) -> Self {
             // get a memory address in the allocator that is 64byte aligned.
             // use that as the new base_ptr.
             let ref_inner = unsafe { &mut *ref_allocator.inner.get() };
-            let pre_checkpoint = *ref_inner;
-
-            let ref_offset_ptr = ref_inner.offset_ptr;
-            let ref_offset = ref_inner.offset;
-            let required_alignment_offset =
-                calc_additional_alignment_offset(ref_offset_ptr.addr(), 64);
-
-            if ref_offset.saturating_add(required_alignment_offset) > ref_allocator.capacity {
-                return Err(AllocError);
-            }
-
-            ref_inner.offset_ptr = unsafe { ref_inner.offset_ptr.add(required_alignment_offset) };
-            ref_inner.offset += required_alignment_offset;
-
-            Ok(Self {
+            let checkpoint = *ref_inner;
+            Self {
                 ref_allocator,
-                pre_checkpoint,
-                post_checkpoint: *ref_inner,
-            })
+                checkpoint,
+            }
         }
 
         /// Set the allocator's internal offsets to the beginning of its memory
@@ -601,7 +585,7 @@ pub mod scratch {
         /// allocator.
         pub fn reset(&mut self) {
             let inner: &mut Inner = unsafe { &mut *self.ref_allocator.inner.get() };
-            *inner = self.post_checkpoint;
+            *inner = self.checkpoint;
         }
     }
 
@@ -618,7 +602,7 @@ pub mod scratch {
     impl<'a> Drop for ScratchAllocator<'a> {
         fn drop(&mut self) {
             let inner: &mut Inner = unsafe { &mut *self.ref_allocator.inner.get() };
-            *inner = self.pre_checkpoint;
+            *inner = self.checkpoint;
         }
     }
 
@@ -642,8 +626,8 @@ pub mod scratch {
                 let test: Vec<u8> = bump_alloc.get_non_zero_data_vec();
                 assert_eq!(test, vec![1, 2, 3, 4]);
 
-                let mut scratch = unsafe { ScratchAllocator::new(&bump_alloc).unwrap() };
-                checkpoint_offset = scratch.pre_checkpoint.offset;
+                let mut scratch = unsafe { ScratchAllocator::new(&bump_alloc) };
+                checkpoint_offset = scratch.checkpoint.offset;
                 {
                     let mut w: AVec<usize, _> = AVec::with_capacity_in(8, &scratch);
                     w.push(11);
@@ -656,7 +640,7 @@ pub mod scratch {
                 }
 
                 scratch.reset();
-                assert_eq!(bump_alloc.get_offset(), scratch.post_checkpoint.offset);
+                assert_eq!(bump_alloc.get_offset(), scratch.checkpoint.offset);
 
                 {
                     let mut w: AVec<usize, _> = AVec::with_capacity_in(16, &scratch);
