@@ -1,10 +1,9 @@
-// growable arena allocator that forms a linked list of potentially
-// multiple dynamic_bump allocators. when an allocation does not fit into
-// the current node, a new node is allocated with at least a certain growth
-// factor (with the factor being increased until the allocation fits).
-// when the arena is reset, all but the largest nodes are deallocated, and
-// the pointer in the remaining node is set to the start of that node.
-// TODO
+/* smalloc/arena.rs
+ * Version: v0.1.0
+ *
+ * Copyright © 2026 Tommy Breslein <https://www.codeberg.org/tbreslein>
+ * SPDX-License-Identifier: MIT
+ */
 
 use std::{cell::UnsafeCell, ptr::NonNull};
 
@@ -45,8 +44,6 @@ use crate::bump::BumpAllocator;
 ///
 /// arena.reset();
 /// ```
-#[repr(align(64))]
-#[derive(Debug)]
 pub struct ArenaAllocator {
     head: NonNull<Region>,
     current: UnsafeCell<NonNull<Region>>,
@@ -276,7 +273,7 @@ impl SmallocAllocator for ArenaAllocator {
 ///
 /// This is the work horse of the arena, managing its own piece of memory, and
 /// optionally pointing to the next node.
-#[derive(Debug)]
+#[repr(align(64))]
 struct Region {
     allocator: BumpAllocator,
     next: Option<NonNull<Region>>,
@@ -422,4 +419,58 @@ mod tests {
     }
 }
 
-pub mod scratch {}
+#[cfg(feature = "scratch")]
+pub mod scratch {
+    use super::*;
+    use crate::SmallocAllocator;
+
+    #[repr(align(64))]
+    pub struct ScratchAllocator<'a> {
+        ref_allocator: &'a ArenaAllocator,
+        checkpoint: Checkpoint,
+    }
+
+    #[derive(Copy, Clone)]
+    struct Checkpoint {
+        ptr: NonNull<Region>,
+        offset: usize,
+    }
+
+    impl<'a> ScratchAllocator<'a> {
+        pub unsafe fn new(ref_allocator: &'a ArenaAllocator) -> Self {
+            todo!()
+            // Self {
+            //     ref_allocator,
+            //     checkpoint: Checkpoint {
+            //         ptr: ref_allocator.get_current_region(),
+            //         offset: ref_allocator.get_offset(),
+            //     },
+            // }
+        }
+
+        pub fn reset(&mut self) {
+            // TODO: this is a bit tough, because I need interior mutability
+            // for the arena in order to reset its state to the scratch's
+            // checkpoint, but I might only be able to do that by wrapping the
+            // arena state in an unsafecell, and do I really want to do that for
+            // the entire arena?
+            todo!()
+        }
+    }
+
+    unsafe impl<'a> Allocator for ScratchAllocator<'a> {
+        fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+            self.ref_allocator.allocate(layout)
+        }
+
+        unsafe fn deallocate(&self, _: NonNull<u8>, _: Layout) {
+            // NOOP
+        }
+    }
+
+    impl<'a> Drop for ScratchAllocator<'a> {
+        fn drop(&mut self) {
+            self.reset()
+        }
+    }
+}

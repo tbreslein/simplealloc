@@ -1,3 +1,10 @@
+/* smalloc/bump.rs
+ * Version: v0.1.0
+ *
+ * Copyright © 2026 Tommy Breslein <https://www.codeberg.org/tbreslein>
+ * SPDX-License-Identifier: MIT
+ */
+
 use super::*;
 use std::{alloc::Layout, cell::UnsafeCell, ptr::NonNull};
 
@@ -87,7 +94,6 @@ use std::{alloc::Layout, cell::UnsafeCell, ptr::NonNull};
 // data, our cache line with our allocator would need to be invalidated leading
 // to a cache miss in our thread.
 #[repr(align(64))]
-#[derive(Debug)]
 pub struct BumpAllocator {
     /// In order to pass around shared references to the [BumpAllocator] without
     /// losing the ability to modify the fields, we wrap those fields that need
@@ -108,7 +114,7 @@ pub struct BumpAllocator {
     capacity: usize,
 }
 
-#[derive(Debug, Copy, Clone)]
+#[derive(Copy, Clone)]
 struct Inner {
     /// Pointer to where the next allocation my start, sans alignment.
     offset_ptr: *mut libc::c_void,
@@ -473,6 +479,7 @@ mod tests {
     }
 }
 
+#[cfg(feature = "scratch")]
 pub mod scratch {
     use super::*;
 
@@ -539,7 +546,6 @@ pub mod scratch {
     /// // free to check the test suite for a couple ways you can ensure these
     /// // properties are held.
     /// ```
-    #[derive(Debug)]
     #[repr(align(64))]
     pub struct ScratchAllocator<'a> {
         /// The [BumpAllocator] underneath [Self].

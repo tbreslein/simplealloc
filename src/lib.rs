@@ -18,16 +18,15 @@ use std::alloc::Layout;
 #[cfg(feature = "nightly")]
 use std::alloc::{AllocError, Allocator};
 
-// pub mod static_bump;
+#[cfg(feature = "arena")]
 pub mod arena;
 pub mod bump;
 
 // TODO:
 // - maybe PAGE_SIZE as a OnceLock is overkill. it's probably enough to just
 //   expose the function that returns you the page size in bytes?
-// - make AllocatorTest a trait that I actually want to expose that all smalloc
-//   allocators should adhere to
-// - implement the arena and arena scratch
+// - remove the 64 byte alignment thingies in bump::scratch
+// - add data checks to the arena test
 
 // Here's a collection of links used as references and learned a lot from:
 // https://www.brochweb.com/blog/post/how-to-create-a-custom-memory-allocator-in-rust/

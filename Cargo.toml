@@ -14,5 +14,6 @@ libc = "0.2.182"
 
 [features]
 nightly = []
-unsafe_scratch = []
-default = []
+scratch = []
+arena = []
+default = ["arena", "scratch"]
