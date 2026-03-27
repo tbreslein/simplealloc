@@ -45,6 +45,10 @@ use crate::bump::BumpAllocator;
 /// arena.reset();
 /// ```
 pub struct ArenaAllocator {
+    inner: UnsafeCell<Inner>,
+}
+
+struct Inner {
     head: NonNull<Region>,
     current: UnsafeCell<NonNull<Region>>,
 }
@@ -52,7 +56,7 @@ pub struct ArenaAllocator {
 unsafe impl Allocator for ArenaAllocator {
     fn allocate(&self, layout: std::alloc::Layout) -> Result<std::ptr::NonNull<[u8]>, AllocError> {
         unsafe {
-            let current: &mut NonNull<Region> = &mut *self.current.get();
+            let current: &mut NonNull<Region> = self.get_current_region_mut();
 
             // in case the current Region cannot fit the requested allocation,
             // we allocate a new region, set that as the current region, and
@@ -133,8 +137,10 @@ must not reach or exceed usize::MAX"
     pub fn new_with_min_bytes(bytes: usize) -> Result<Self, AllocError> {
         let region: NonNull<Region> = Region::new_ptr(bytes)?;
         Ok(Self {
-            head: region,
-            current: region.into(),
+            inner: UnsafeCell::new(Inner {
+                head: region,
+                current: region.into(),
+            }),
         })
     }
 
@@ -149,9 +155,10 @@ must not reach or exceed usize::MAX"
     /// to the arena in the same scope. This is to ensure that we do not create
     /// dangling pointers leading to illegal memory accesses.
     pub fn reset(&mut self) {
-        let mut new_head: *mut Region = self.head.as_ptr();
-
         unsafe {
+            let inner = self.get_inner_mut();
+            let mut new_head: *mut Region = inner.head.as_ptr();
+
             // starting at `self.head`, loop through the regions of the arena
             // until we find a region that does not have `next` set. along the
             // way, we deallocate the regions we "leave" behind.
@@ -172,26 +179,36 @@ must not reach or exceed usize::MAX"
                         // have received this ptr if it was null.
                         // furthermore, even the initial current_ptr cannot be
                         // null, because it was wrapped in a NonNull
-                        self.head = NonNull::new(new_head).unwrap();
-                        self.current = self.head.into();
+                        inner.head = NonNull::new(new_head).unwrap();
+                        inner.current = inner.head.into();
                         break;
                     }
                 }
             }
-            self.head.as_mut().allocator.reset();
+            inner.head.as_mut().allocator.reset();
         }
     }
 
     #[inline(always)]
-    fn get_current_region(&self) -> NonNull<Region> {
-        unsafe { *self.current.get() }
+    unsafe fn get_inner_mut(&self) -> &mut Inner {
+        unsafe { &mut *self.inner.get() }
+    }
+
+    #[inline(always)]
+    unsafe fn get_head_as_ptr(&self) -> *mut Region {
+        unsafe { self.get_inner_mut().head.as_ptr() }
+    }
+
+    #[inline(always)]
+    unsafe fn get_current_region_mut(&self) -> &mut NonNull<Region> {
+        unsafe { &mut *self.get_inner_mut().current.get() }
     }
 
     #[cfg(test)]
     fn get_region_count(&self) -> usize {
-        let mut current_region: *mut Region = self.head.as_ptr();
         let mut count = 1;
         unsafe {
+            let mut current_region: *mut Region = self.get_head_as_ptr();
             while let Some(next) = (*current_region).next {
                 current_region = next.as_ptr();
                 count += 1;
@@ -203,16 +220,17 @@ must not reach or exceed usize::MAX"
 
 impl Drop for ArenaAllocator {
     fn drop(&mut self) {
-        Region::recurse_dealloc(&mut self.head);
+        let inner = unsafe { self.get_inner_mut() };
+        Region::recurse_dealloc(&mut inner.head);
     }
 }
 
 impl SmallocAllocator for ArenaAllocator {
     fn get_capacity(&self) -> usize {
-        let mut current_region: *mut Region = self.head.as_ptr();
         let mut cap;
 
         unsafe {
+            let mut current_region: *mut Region = self.get_head_as_ptr();
             cap = (*current_region).get_capacity();
             while let Some(next) = (*current_region).next {
                 current_region = next.as_ptr();
@@ -225,7 +243,7 @@ impl SmallocAllocator for ArenaAllocator {
 
     fn try_calc_alignment_offset(&self, layout: Layout) -> AlignmentResult {
         unsafe {
-            self.get_current_region()
+            self.get_current_region_mut()
                 .as_ref()
                 .try_calc_alignment_offset(layout)
         }
@@ -237,7 +255,7 @@ impl SmallocAllocator for ArenaAllocator {
         size: usize,
     ) -> std::ptr::NonNull<[u8]> {
         unsafe {
-            self.get_current_region()
+            self.get_current_region_mut()
                 .as_ref()
                 .allocate_into_chunk(alloc_start_offset, size)
         }
@@ -245,14 +263,13 @@ impl SmallocAllocator for ArenaAllocator {
 
     #[cfg(test)]
     fn get_data(&self) -> &[u8] {
-        unsafe { self.get_current_region().as_ref().get_data() }
+        unsafe { self.get_current_region_mut().as_ref().get_data() }
     }
 
     #[cfg(test)]
     fn get_non_zero_data_vec(&self) -> Vec<u8> {
-        let mut current_region: *mut Region = self.head.as_ptr();
-
         unsafe {
+            let mut current_region: *mut Region = self.get_head_as_ptr();
             let mut v = (*current_region).get_non_zero_data_vec();
             while let Some(next) = (*current_region).next {
                 current_region = next.as_ptr();
@@ -264,7 +281,7 @@ impl SmallocAllocator for ArenaAllocator {
 
     #[cfg(test)]
     fn get_offset(&self) -> usize {
-        unsafe { self.get_current_region().as_ref().get_offset() }
+        unsafe { self.get_current_region_mut().as_ref().get_offset() }
     }
 }
 
