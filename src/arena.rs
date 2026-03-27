@@ -194,9 +194,19 @@ must not reach or exceed usize::MAX"
         unsafe { &mut *self.inner.get() }
     }
 
+    // #[inline(always)]
+    // unsafe fn get_inner(&self) -> &Inner {
+    //     unsafe { self.inner.get().as_ref().unwrap() }
+    // }
+
     #[inline(always)]
     unsafe fn get_head_as_ptr(&self) -> *mut Region {
         unsafe { self.get_inner_mut().head.as_ptr() }
+    }
+
+    #[inline(always)]
+    unsafe fn get_current_region(&self) -> NonNull<Region> {
+        unsafe { *self.get_inner_mut().current.get() }
     }
 
     #[inline(always)]
@@ -279,7 +289,6 @@ impl SmallocAllocator for ArenaAllocator {
         }
     }
 
-    #[cfg(test)]
     fn get_offset(&self) -> usize {
         unsafe { self.get_current_region_mut().as_ref().get_offset() }
     }
@@ -356,7 +365,6 @@ impl SmallocAllocator for Region {
         self.allocator.get_non_zero_data_vec()
     }
 
-    #[cfg(test)]
     fn get_offset(&self) -> usize {
         self.allocator.get_offset()
     }
@@ -455,23 +463,27 @@ pub mod scratch {
 
     impl<'a> ScratchAllocator<'a> {
         pub unsafe fn new(ref_allocator: &'a ArenaAllocator) -> Self {
-            todo!()
-            // Self {
-            //     ref_allocator,
-            //     checkpoint: Checkpoint {
-            //         ptr: ref_allocator.get_current_region(),
-            //         offset: ref_allocator.get_offset(),
-            //     },
-            // }
+            unsafe {
+                let ptr = ref_allocator.get_current_region();
+                let offset = ptr.as_ref().get_offset();
+                Self {
+                    ref_allocator,
+                    checkpoint: Checkpoint { ptr, offset },
+                }
+            }
         }
 
         pub fn reset(&mut self) {
-            // TODO: this is a bit tough, because I need interior mutability
-            // for the arena in order to reset its state to the scratch's
-            // checkpoint, but I might only be able to do that by wrapping the
-            // arena state in an unsafecell, and do I really want to do that for
-            // the entire arena?
-            todo!()
+            unsafe {
+                let arena_inner = self.ref_allocator.get_inner_mut();
+                arena_inner.current = UnsafeCell::new(self.checkpoint.ptr);
+                arena_inner
+                    .current
+                    .get_mut()
+                    .as_mut()
+                    .allocator
+                    .set_offset(self.checkpoint.offset);
+            }
         }
     }
 

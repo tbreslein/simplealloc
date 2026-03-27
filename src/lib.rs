@@ -105,7 +105,6 @@ pub(crate) trait SmallocAllocator {
     fn get_non_zero_data_vec(&self) -> Vec<u8>;
 
     /// return the offset in the allocator's "current" data region.
-    #[cfg(test)]
     fn get_offset(&self) -> usize;
 }
 

@@ -236,6 +236,12 @@ impl BumpAllocator {
         inner.offset_ptr = self.base_ptr;
     }
 
+    // this should only be used by the arena scratch allocator
+    pub(crate) fn set_offset(&mut self, offset: usize) {
+        let inner: &mut Inner = unsafe { &mut *self.inner.get() };
+        inner.offset = offset;
+    }
+
     pub(crate) fn dealloc(&mut self) {
         #[cfg(unix)]
         unsafe {
@@ -325,7 +331,6 @@ impl SmallocAllocator for BumpAllocator {
             .collect()
     }
 
-    #[cfg(test)]
     fn get_offset(&self) -> usize {
         unsafe { (*self.inner.get()).offset }
     }
