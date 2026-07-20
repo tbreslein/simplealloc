@@ -11,11 +11,13 @@ use std::{alloc::Layout, cell::UnsafeCell, ptr::NonNull};
 /// A linear bump allocator with a fixed runtime-size.
 ///
 /// ```
+/// # #![cfg_attr(feature = "nightly", feature(allocator_api))]
 /// use smalloc::bump::BumpAllocator;
 ///
 /// #[cfg(not(feature = "nightly"))]
-/// use allocator_api2::alloc::{AllocError, Allocator};
 /// type AVec<T, A> = allocator_api2::vec::Vec<T, A>;
+/// #[cfg(feature = "nightly")]
+/// type AVec<T, A> = std::vec::Vec<T, A>;
 ///
 /// // Construct a new BumpAllocator with a capacity of at least 32 bytes.
 /// // NOTE: the allocated memory is always rounded up to a full memory page.
@@ -37,16 +39,16 @@ use std::{alloc::Layout, cell::UnsafeCell, ptr::NonNull};
 ///
 ///   - instant mass deallocation when resetting the allocator: when using the
 ///     allocator's `reset` method, it effectively just resets a pointer. the
-///     old that you wrote to still technically exists, but is now unreachable.
+///     old data that you wrote still technically exists, but is now unreachable.
 ///
 /// There are also caveats though:
 ///
-///   - whenever something that has been allocated into this allocator is
-///     dropped, it is not going to be deallocated; its memory is just
-///     unreachable. thus, any custom `Drop` logic won't fire
+///   - dropping a collection still runs the `Drop` implementation of every
+///     value it owns, but the allocator does not reclaim that collection's
+///     backing bytes. those bytes only become reusable after a reset
 ///
-///   - an allocator like this is not thread safe, and thus doesn't implement
-///     neither `Send` nor `Sync`. if you want to use allocators in a threaded
+///   - an allocator like this is not thread safe, and thus implements neither
+///     `Send` nor `Sync`. if you want to use allocators in a threaded
 ///     context, you will need to construct a new allocator per thread. it is
 ///     absolutely possible to write thread-safe allocators by wrapping the
 ///     sensitive bits in some sort of lock, but you need to be very careful
@@ -55,11 +57,13 @@ use std::{alloc::Layout, cell::UnsafeCell, ptr::NonNull};
 /// Speaking of resets, here is an example for how to use that!
 ///
 /// ```
+/// # #![cfg_attr(feature = "nightly", feature(allocator_api))]
 /// use smalloc::bump::BumpAllocator;
 ///
 /// #[cfg(not(feature = "nightly"))]
-/// use allocator_api2::alloc::{AllocError, Allocator};
 /// type AVec<T, A> = allocator_api2::vec::Vec<T, A>;
+/// #[cfg(feature = "nightly")]
+/// type AVec<T, A> = std::vec::Vec<T, A>;
 ///
 /// // if you want to be able to reset the allocator, you need to mark it
 /// // mutable, which means that any allocations into this allocator need to
@@ -116,7 +120,7 @@ pub struct BumpAllocator {
 
 #[derive(Copy, Clone)]
 struct Inner {
-    /// Pointer to where the next allocation my start, sans alignment.
+    /// Pointer to where the next allocation may start, sans alignment.
     offset_ptr: *mut libc::c_void,
 
     /// Number of bytes the [Inner::offset_ptr] is offset from the
@@ -126,6 +130,9 @@ struct Inner {
 
 unsafe impl Allocator for BumpAllocator {
     fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        // split allocation into a read-only bounds check and the actual pointer
+        // update. this makes sure the bump pointer is never moved by a failed
+        // allocation.
         match self.try_calc_alignment_offset(layout) {
             AlignmentResult::Offset(x) => unsafe { Ok(self.allocate_into_chunk(x, layout.size())) },
             AlignmentResult::ChunkExhausted | AlignmentResult::Error => Err(AllocError),
@@ -133,7 +140,9 @@ unsafe impl Allocator for BumpAllocator {
     }
 
     unsafe fn deallocate(&self, _: NonNull<u8>, _: Layout) {
-        // No op, because you cannot dealloc from a bump allocator
+        // bump allocators cannot reclaim one allocation without also reclaiming
+        // everything after it. reset or Drop therefore handles deallocation in
+        // one operation instead.
     }
 }
 
@@ -181,7 +190,7 @@ impl BumpAllocator {
                 // we inform the kernel that we want the memory region to be
                 // exclusive to our process, and filled with zeroes
                 libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                // the remaining to are unused when when libc::MAP_ANONYMOUS is set
+                // the remaining two are unused when libc::MAP_ANONYMOUS is set
                 -1,
                 0,
             );
@@ -226,22 +235,34 @@ impl BumpAllocator {
     /// In effect, this "clears" the allocator such that you can reuse its
     /// memory without requesting new memory from the OS.
     ///
-    /// Due to this method requiring a mutable reference to the allocator, this
-    /// method cannot be used while there's still anything holding a reference
-    /// to the arena in the same scope. This is to ensure that we do not create
-    /// dangling pointers leading to illegal memory accesses.
+    /// this method requires a mutable reference to the allocator, so the
+    /// borrow checker prevents it from being called while allocator-aware
+    /// collections still borrow the bump allocator. raw blocks returned
+    /// directly by [`Allocator::allocate`] do not carry such a borrow; callers
+    /// must stop using those pointers before resetting.
     pub fn reset(&mut self) {
         let inner: &mut Inner = unsafe { &mut *self.inner.get() };
         inner.offset = 0;
         inner.offset_ptr = self.base_ptr;
     }
 
-    // this should only be used by the arena scratch allocator
+    /// restore a particular position inside the chunk.
+    ///
+    /// this is used by the arena scratch allocator when its checkpoint sits in
+    /// the middle of a region. both forms of the position must move together:
+    /// `offset` is used for bounds checks while `offset_ptr` is used for the
+    /// actual write.
     pub(crate) fn set_offset(&mut self, offset: usize) {
+        debug_assert!(offset <= self.capacity);
         let inner: &mut Inner = unsafe { &mut *self.inner.get() };
         inner.offset = offset;
+        inner.offset_ptr = unsafe { self.base_ptr.add(offset) };
     }
 
+    /// release the allocator's complete page-backed chunk.
+    ///
+    /// region teardown calls this directly because freeing a raw Region header
+    /// does not run the [BumpAllocator] field's Drop implementation.
     pub(crate) fn dealloc(&mut self) {
         #[cfg(unix)]
         unsafe {
@@ -307,9 +328,16 @@ impl SmallocAllocator for BumpAllocator {
     ) -> std::ptr::NonNull<[u8]> {
         unsafe {
             let inner: &mut Inner = &mut *self.inner.get();
+
+            // skip any alignment padding calculated earlier, then advance both
+            // representations of the bump position to the first byte after the
+            // new allocation.
             let alloc_start_ptr = inner.offset_ptr.add(alloc_start_offset);
             inner.offset += alloc_start_offset + size;
             inner.offset_ptr = alloc_start_ptr.add(size);
+
+            // Allocator returns a pointer to a byte slice, where the slice
+            // length communicates the number of bytes granted to the caller.
             NonNull::from(std::slice::from_raw_parts(
                 alloc_start_ptr as *const u8,
                 size,
@@ -433,6 +461,37 @@ mod tests {
     }
 
     #[test]
+    fn test_alignment_and_failed_allocation() {
+        let allocator = BumpAllocator::new_with_bytes(64).unwrap();
+
+        // allocating one byte first deliberately leaves the next free address
+        // unsuitable for a u64. the allocator must skip a few padding bytes so
+        // that the second pointer is divisible by u64's required alignment.
+        let byte = allocator.allocate(Layout::new::<u8>()).unwrap();
+        let number = allocator.allocate(Layout::new::<u64>()).unwrap();
+        let byte_address = byte.cast::<u8>().as_ptr().addr();
+        let number_address = number.cast::<u8>().as_ptr().addr();
+
+        assert_eq!(number_address % align_of::<u64>(), 0);
+        assert!(number_address >= byte_address + size_of::<u8>());
+        assert_eq!(
+            allocator.get_offset(),
+            number_address - byte_address + size_of::<u64>()
+        );
+
+        // `Vec::push` aborts the process when its allocator cannot grow, but
+        // calling Allocator::allocate directly lets us inspect that failure.
+        // a rejected allocation must not consume any of the remaining space.
+        let offset_before_failed_allocation = allocator.get_offset();
+        let layout_larger_than_remaining_space =
+            Layout::from_size_align(allocator.get_capacity(), 1).unwrap();
+        let result = allocator.allocate(layout_larger_than_remaining_space);
+
+        assert!(result.is_err());
+        assert_eq!(allocator.get_offset(), offset_before_failed_allocation);
+    }
+
+    #[test]
     fn test_multiple_allocations() {
         let allocator = BumpAllocator::new_with_bytes(64).unwrap();
 
@@ -484,6 +543,7 @@ mod tests {
     }
 }
 
+/// scoped checkpoints backed by a [`BumpAllocator`].
 #[cfg(feature = "scratch")]
 pub mod scratch {
     use super::*;
@@ -499,25 +559,22 @@ pub mod scratch {
     /// because you can create several small checkpoints to reset it to, but
     /// still have all of its upsides.
     ///
-    /// NOTE: scratch allocators are inherintly unsafe, hence why I marked the
-    /// constructor unsafe. The reason for this is that creating the scratch
-    /// does not stop you from interacting with the original allocator.
-    /// Whenever you create a scratch allocator, you need to make sure that:
-    ///
-    /// - you don't reset the underlying allocator
-    /// - you don't allocate new data into the underlying allocator
-    /// - you don't trigger any reallocations of objects that have been
-    ///   allocated into the underlying allocator
+    /// NOTE: scratch allocators are inherently unsafe, hence why I marked the
+    /// constructor unsafe. creating one does not stop direct use of the
+    /// underlying bump allocator or the creation of another scratch over the
+    /// same memory. [`ScratchAllocator::new`] documents the complete rules.
     ///
     /// # Usage
     ///
     /// ```
+    /// # #![cfg_attr(feature = "nightly", feature(allocator_api))]
     /// use smalloc::bump::BumpAllocator;
     /// use smalloc::bump::scratch::ScratchAllocator;
     ///
     /// #[cfg(not(feature = "nightly"))]
-    /// use allocator_api2::alloc::{AllocError, Allocator};
     /// type AVec<T, A> = allocator_api2::vec::Vec<T, A>;
+    /// #[cfg(feature = "nightly")]
+    /// type AVec<T, A> = std::vec::Vec<T, A>;
     ///
     /// // Construct a new BumpAllocator with 2 memory pages of capacity
     /// let bump_allocator = BumpAllocator::new_with_pages(2).unwrap();
@@ -547,24 +604,44 @@ pub mod scratch {
     ///
     /// // now that the scratch is dropped the bump allocator is mostly back to
     /// // the state it was before. the scratch's data is still in the bump's
-    /// // buffer, but it's unreachabale and is free to be overwritten. feel
+    /// // buffer, but it's unreachable and is free to be overwritten. feel
     /// // free to check the test suite for a couple ways you can ensure these
     /// // properties are held.
     /// ```
-    #[repr(align(64))]
+    // a scratch owns no allocation buffer and only forwards requested Layouts
+    // to the backing allocator. cache-line alignment would only add padding to
+    // this wrapper; it would not change the alignment of allocated memory.
     pub struct ScratchAllocator<'a> {
         /// The [BumpAllocator] underneath [Self].
         ref_allocator: &'a BumpAllocator,
+        /// copy of both bump positions at the moment the scratch was created.
         checkpoint: Inner,
     }
 
     impl<'a> ScratchAllocator<'a> {
-        /// # SAFETY
-        /// ensure that you don't reference or push into the allocator you are
-        /// passing as an argument, while this scratch allocator is in scope.
+        /// record the bump allocator's current position and use it as a scratch
+        /// checkpoint.
+        ///
+        /// constructing a scratch does not allocate any memory by itself.
+        ///
+        /// # Safety
+        ///
+        /// while this scratch allocator exists:
+        ///
+        /// - do not allocate through the underlying bump allocator directly
+        /// - do not reset the underlying bump allocator
+        /// - do not create or use another scratch over the same bump allocator
+        /// - do not trigger reallocations of collections which use the
+        ///   underlying bump allocator directly
+        ///
+        /// in other words, this scratch needs exclusive control over the bump
+        /// allocator's cursor. reading allocations made before the checkpoint
+        /// is fine. moving the cursor independently is not, because resetting
+        /// the scratch could then make live allocations overlap.
         pub unsafe fn new(ref_allocator: &'a BumpAllocator) -> Self {
-            // get a memory address in the allocator that is 64byte aligned.
-            // use that as the new base_ptr.
+            // Inner is Copy, so this takes a snapshot without allocating any
+            // additional memory. restoring both fields later puts the bump
+            // allocator back at exactly this position.
             let ref_inner = unsafe { &mut *ref_allocator.inner.get() };
             let checkpoint = *ref_inner;
             Self {
@@ -573,21 +650,18 @@ pub mod scratch {
             }
         }
 
-        /// Set the allocator's internal offsets to the beginning of its memory
-        /// chunk.
+        /// discard every allocation made through this scratch and return the
+        /// underlying bump allocator to the saved checkpoint.
         ///
-        /// In effect, this "clears" the allocator such that you can reuse its
-        /// memory without requesting new memory from the OS.
+        /// this requires a mutable reference, so the borrow checker prevents a
+        /// reset while a collection still borrows the scratch. raw blocks from
+        /// [`Allocator::allocate`] are not tied to that borrow and must no
+        /// longer be used when resetting. the old bytes are not zeroed; they
+        /// simply become available for later allocations to overwrite.
         ///
-        /// Due to this method requiring a mutable reference to the allocator,
-        /// this method cannot be used while there's still anything holding a
-        /// reference to the arena in the same scope. This is to ensure that we
-        /// do not create dangling pointers leading to illegal memory accesses.
-        ///
-        /// Unlike other `reset` methods, keep in mind that for a scratch
-        /// allocator this resets its state to what it was after constructing
-        /// the scratch itself. This does not further influence the underlying
-        /// allocator.
+        /// unlike [`BumpAllocator::reset`], this does not return all the way to
+        /// the beginning of the chunk. allocations made before the scratch
+        /// remain intact.
         pub fn reset(&mut self) {
             let inner: &mut Inner = unsafe { &mut *self.ref_allocator.inner.get() };
             *inner = self.checkpoint;
@@ -596,16 +670,21 @@ pub mod scratch {
 
     unsafe impl<'a> Allocator for ScratchAllocator<'a> {
         fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+            // the scratch owns no memory itself; it only changes where the
+            // underlying bump allocator will be restored to.
             self.ref_allocator.allocate(layout)
         }
 
         unsafe fn deallocate(&self, _: NonNull<u8>, _: Layout) {
-            // NOOP
+            // individual deallocation remains a no-op. reset or Drop reclaims
+            // all memory allocated after the checkpoint at once.
         }
     }
 
     impl<'a> Drop for ScratchAllocator<'a> {
         fn drop(&mut self) {
+            // dropping is an automatic reset, which is what gives the scratch
+            // allocator its scoped behavior.
             let inner: &mut Inner = unsafe { &mut *self.ref_allocator.inner.get() };
             *inner = self.checkpoint;
         }

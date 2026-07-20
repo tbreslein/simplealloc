@@ -5,6 +5,24 @@
  * SPDX-License-Identifier: MIT
  */
 
+//! small allocators for learning how Rust's allocator API fits together.
+//!
+//! the crate contains two allocator designs:
+//!
+//! - [`bump::BumpAllocator`] owns one fixed-size memory chunk and moves an
+//!   offset forward for every allocation
+//! - [`arena::ArenaAllocator`] links several bump allocators together, adding a
+//!   larger one whenever the current region fills up
+//!
+//! both allocators intentionally make individual deallocation a no-op. reset
+//! makes owned storage reusable in bulk, while dropping an allocator releases
+//! its backing storage. the `scratch` feature adds scoped checkpoints which
+//! automatically reset when they are dropped.
+//!
+//! stable Rust uses the allocator traits and collections from
+//! [`allocator_api2`]. enabling the `nightly` feature switches the allocator
+//! implementations to the equivalent API in `std`.
+
 #![cfg_attr(feature = "nightly", feature(allocator_api))]
 
 #[cfg(not(feature = "nightly"))]
@@ -13,29 +31,29 @@ use allocator_api2::alloc::{AllocError, Allocator};
 // small convenience for writing tests
 #[cfg(all(not(feature = "nightly"), test))]
 type AVec<T, A> = allocator_api2::vec::Vec<T, A>;
+#[cfg(all(feature = "nightly", test))]
+type AVec<T, A> = std::vec::Vec<T, A>;
 
 use std::alloc::Layout;
 #[cfg(feature = "nightly")]
 use std::alloc::{AllocError, Allocator};
 
+/// a growable allocator made from a linked list of bump allocator regions.
 #[cfg(feature = "arena")]
 pub mod arena;
+/// a fixed-size linear allocator and its optional scratch allocator.
 pub mod bump;
-
-// TODO:
-// - maybe PAGE_SIZE as a OnceLock is overkill. it's probably enough to just
-//   expose the function that returns you the page size in bytes?
-// - remove the 64 byte alignment thingies in bump::scratch
-// - add data checks to the arena test
 
 // Here's a collection of links used as references and learned a lot from:
 // https://www.brochweb.com/blog/post/how-to-create-a-custom-memory-allocator-in-rust/
 // https://os.phil-opp.com/allocator-designs/
 // https://antonz.org/allocators/
 
-// TODO: maybe this is overkill
+// the page size cannot change while the process is running, so ask the OS once
+// and reuse the answer for every allocator constructed afterwards.
 static PAGE_SIZE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
 
+/// return the operating system's memory page size in bytes.
 fn get_page_size() -> usize {
     *PAGE_SIZE.get_or_init(|| {
         #[cfg(unix)]
@@ -63,12 +81,22 @@ fn get_page_size() -> usize {
     })
 }
 
+/// the three possible outcomes of checking an allocation against a memory
+/// chunk.
 pub(crate) enum AlignmentResult {
+    /// the allocation fits after skipping this many bytes for alignment.
     Offset(usize),
+    /// the calculation was valid, but the chunk does not have enough room.
     ChunkExhausted,
+    /// calculating the allocation bounds overflowed the address space.
     Error,
 }
 
+/// common operations shared by bump allocators, arena regions and arenas.
+///
+/// this is an internal companion to [`Allocator`]. keeping the bookkeeping in
+/// one place lets the bump allocator do the actual pointer arithmetic while an
+/// arena decides which region should receive an allocation.
 pub(crate) trait SmallocAllocator {
     /// return the capacity limit for the allocator
     fn get_capacity(&self) -> usize;
@@ -76,7 +104,9 @@ pub(crate) trait SmallocAllocator {
     /// try fitting the layout in the allocator, and return the alignment offset
     /// needed for this allocation.
     ///
-    /// if this allocation won't fit, return an [AllocError].
+    /// if this allocation won't fit, return
+    /// [`AlignmentResult::ChunkExhausted`]. arithmetic overflow is reported as
+    /// [`AlignmentResult::Error`].
     fn try_calc_alignment_offset(&self, layout: Layout) -> AlignmentResult;
 
     /// allocate into internal memory chunk. this method assumes that you have
