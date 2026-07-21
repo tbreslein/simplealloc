@@ -111,7 +111,7 @@ pub struct BumpAllocator {
     inner: UnsafeCell<Inner>,
 
     /// the pointer to the memory chunk we are managing.
-    base_ptr: *mut libc::c_void,
+    base_ptr: *mut u8,
 
     /// The maximum capacity for this allocator. This is always a multiple of a
     /// page size.
@@ -121,7 +121,7 @@ pub struct BumpAllocator {
 #[derive(Copy, Clone)]
 struct Inner {
     /// Pointer to where the next allocation may start, sans alignment.
-    offset_ptr: *mut libc::c_void,
+    offset_ptr: *mut u8,
 
     /// Number of bytes the [Inner::offset_ptr] is offset from the
     /// [BumpAllocator::base_ptr].
@@ -177,7 +177,7 @@ impl BumpAllocator {
         assert!(capacity < usize::MAX);
 
         #[cfg(unix)]
-        let base_ptr = unsafe {
+        let base_ptr: *mut u8 = unsafe {
             let ptr = libc::mmap(
                 // let the OS decide where to put the memory; mmap can after all
                 // also be used to map to a specific memory region
@@ -199,20 +199,21 @@ impl BumpAllocator {
                 return Err(AllocError);
             }
 
-            ptr
+            ptr.cast()
         };
 
         #[cfg(windows)]
-        let base_ptr = unsafe {
+        let base_ptr: *mut u8 = unsafe {
             // NOTE: THIS IS UNTESTED
             use winapi::um;
 
             um::memoryapi::VirtualAlloc(
-                winapi::shared::ntdef::NULL,
+                std::ptr::null_mut(),
                 capacity,
-                um::winnt::MEM_COMMIT,
+                um::winnt::MEM_RESERVE | um::winnt::MEM_COMMIT,
                 um::winnt::PAGE_READWRITE,
             )
+            .cast()
         };
 
         if base_ptr.is_null() {
@@ -266,13 +267,15 @@ impl BumpAllocator {
     pub(crate) fn dealloc(&mut self) {
         #[cfg(unix)]
         unsafe {
-            libc::munmap(self.base_ptr, self.capacity)
+            libc::munmap(self.base_ptr.cast(), self.capacity)
         };
 
         #[cfg(windows)]
         unsafe {
             use winapi::um;
-            um::memoryapi::VirtualFree(self.base_ptr, self.capacity, um::winnt::MEM_RELEASE);
+            let result =
+                um::memoryapi::VirtualFree(self.base_ptr.cast(), 0, um::winnt::MEM_RELEASE);
+            debug_assert_ne!(result, 0, "VirtualFree failed");
         };
     }
 }

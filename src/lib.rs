@@ -74,8 +74,8 @@ fn get_page_size() -> usize {
             #[cfg(target_os = "windows")]
             unsafe {
                 let mut info = core::mem::zeroed();
-                libc::GetSystemInfo(&mut info);
-                return info.dwPageSize as usize;
+                winapi::um::sysinfoapi::GetSystemInfo(&mut info);
+                info.dwPageSize as usize
             }
         }
     })
