@@ -120,12 +120,18 @@ pub struct BumpAllocator {
 
 #[derive(Copy, Clone)]
 struct Inner {
-    /// Pointer to where the next allocation may start, sans alignment.
-    offset_ptr: *mut u8,
-
-    /// Number of bytes the [Inner::offset_ptr] is offset from the
-    /// [BumpAllocator::base_ptr].
+    /// Number of bytes the next allocation may start after
+    /// [BumpAllocator::base_ptr], sans alignment.
     offset: usize,
+}
+
+fn round_capacity(capacity: usize, page_size: usize) -> Result<usize, AllocError> {
+    let capacity = capacity
+        .checked_next_multiple_of(page_size)
+        .ok_or(AllocError)?;
+    (capacity <= isize::MAX as usize)
+        .then_some(capacity)
+        .ok_or(AllocError)
 }
 
 unsafe impl Allocator for BumpAllocator {
@@ -149,9 +155,10 @@ unsafe impl Allocator for BumpAllocator {
 impl BumpAllocator {
     /// Builds a new bump allocator allocating the given number of memory pages.
     ///
+    /// Returns [AllocError] if the page size is unavailable or allocation fails.
     /// Panics if the resulting `capacity == usize::MAX`.
     pub fn new_with_pages(n_pages: usize) -> Result<Self, AllocError> {
-        let bytes = get_page_size().saturating_mul(n_pages);
+        let bytes = get_page_size()?.saturating_mul(n_pages);
         if bytes == usize::MAX {
             panic!(
                 "During BumpAllocator::new_with_pages: page size * n_pages must not reach or exceed usize::MAX"
@@ -166,15 +173,10 @@ impl BumpAllocator {
     /// buffer will always contain a multiple of the system's page size, but
     /// always enough to contain the the given capacity.
     ///
-    /// Panics if `capacity == usize::MAX`.
+    /// Returns [AllocError] if the page size is unavailable, page rounding
+    /// overflows, or allocation fails.
     pub fn new_with_bytes(capacity: usize) -> Result<Self, AllocError> {
-        let page_size = get_page_size();
-        let capacity = if capacity.is_multiple_of(page_size) {
-            capacity
-        } else {
-            capacity.next_multiple_of(get_page_size())
-        };
-        assert!(capacity < usize::MAX);
+        let capacity = round_capacity(capacity, get_page_size()?)?;
 
         #[cfg(unix)]
         let base_ptr: *mut u8 = unsafe {
@@ -222,10 +224,7 @@ impl BumpAllocator {
             Ok(Self {
                 base_ptr,
                 capacity,
-                inner: UnsafeCell::new(Inner {
-                    offset_ptr: base_ptr,
-                    offset: 0,
-                }),
+                inner: UnsafeCell::new(Inner { offset: 0 }),
             })
         }
     }
@@ -244,20 +243,17 @@ impl BumpAllocator {
     pub fn reset(&mut self) {
         let inner: &mut Inner = unsafe { &mut *self.inner.get() };
         inner.offset = 0;
-        inner.offset_ptr = self.base_ptr;
     }
 
     /// restore a particular position inside the chunk.
     ///
     /// this is used by the arena scratch allocator when its checkpoint sits in
-    /// the middle of a region. both forms of the position must move together:
-    /// `offset` is used for bounds checks while `offset_ptr` is used for the
-    /// actual write.
+    /// the middle of a region.
+    #[cfg(all(feature = "arena", feature = "scratch"))]
     pub(crate) fn set_offset(&mut self, offset: usize) {
         debug_assert!(offset <= self.capacity);
         let inner: &mut Inner = unsafe { &mut *self.inner.get() };
         inner.offset = offset;
-        inner.offset_ptr = unsafe { self.base_ptr.add(offset) };
     }
 
     /// release the allocator's complete page-backed chunk.
@@ -287,6 +283,7 @@ impl Drop for BumpAllocator {
 }
 
 impl SmallocAllocator for BumpAllocator {
+    #[cfg(any(feature = "arena", test))]
     fn get_capacity(&self) -> usize {
         self.capacity
     }
@@ -305,16 +302,18 @@ impl SmallocAllocator for BumpAllocator {
         // optimize under the assumption that memory addresses are aligned,
         // meaning that the address of a memory chunk is an integer multiple of
         // the alignment of the data that lives in that chunk.
-        let additional_offset = calc_additional_alignment_offset(inner.offset_ptr.addr(), align);
+        let additional_offset = calc_additional_alignment_offset(
+            unsafe { self.base_ptr.add(current_offset) }.addr(),
+            align,
+        );
         let alloc_start_offset = current_offset.saturating_add(additional_offset);
         let alloc_end_offset = alloc_start_offset.saturating_add(size);
 
         // since we used saturating_add, the highest the alloc_end_offset could
         // be is usize::MAX. if that is reached, one of our earlier additions
         // would have likely overflown, so we return an error here.
-        // since the constructor asserts that the capacity must smaller than
-        // usize::MAX, at most this comparison could turn out to be
-        // `usize::MAX > usize::MAX - 1`, in which case we error out.
+        // This also rejects an end offset at usize::MAX, keeping later offset
+        // arithmetic below the address-space limit.
         if alloc_end_offset == usize::MAX {
             AlignmentResult::Error
         } else if alloc_end_offset > self.capacity {
@@ -332,19 +331,15 @@ impl SmallocAllocator for BumpAllocator {
         unsafe {
             let inner: &mut Inner = &mut *self.inner.get();
 
-            // skip any alignment padding calculated earlier, then advance both
-            // representations of the bump position to the first byte after the
-            // new allocation.
-            let alloc_start_ptr = inner.offset_ptr.add(alloc_start_offset);
+            // skip any alignment padding calculated earlier, then advance the
+            // bump position to the first byte after the new allocation
+            let alloc_start_ptr = self.base_ptr.add(inner.offset + alloc_start_offset);
             inner.offset += alloc_start_offset + size;
-            inner.offset_ptr = alloc_start_ptr.add(size);
 
-            // Allocator returns a pointer to a byte slice, where the slice
-            // length communicates the number of bytes granted to the caller.
-            NonNull::from(std::slice::from_raw_parts(
-                alloc_start_ptr as *const u8,
-                size,
-            ))
+            // allocator returns a fat pointer whose metadata communicates the
+            // number of bytes granted to the caller. construct it directly,
+            // without creating a slice reference over uninitialized storage.
+            NonNull::slice_from_raw_parts(NonNull::new_unchecked(alloc_start_ptr), size)
         }
     }
 
@@ -362,6 +357,7 @@ impl SmallocAllocator for BumpAllocator {
             .collect()
     }
 
+    #[cfg(any(all(feature = "arena", feature = "scratch"), test))]
     fn get_offset(&self) -> usize {
         unsafe { (*self.inner.get()).offset }
     }
@@ -377,7 +373,7 @@ mod tests {
         let current_offset = allocator.get_offset();
         assert_eq!(current_offset, 0, "offset = {:?}", current_offset);
 
-        let elements_per_page = get_page_size() / 8;
+        let elements_per_page = get_page_size().unwrap() / 8;
         {
             let mut v = test_fill_vec_with_3elements(&allocator);
 
@@ -428,9 +424,7 @@ mod tests {
             let x = v.try_reserve_exact(maximum_additional_elements);
             assert!(x.is_ok(), "{:?}", x);
 
-            for i in 0..v.len() {
-                v[i] = 2;
-            }
+            v.fill(2);
             for i in v.len()..(elements_per_page - old_capacity) {
                 v.push(i as u64);
             }
@@ -461,6 +455,15 @@ mod tests {
             let first_non_zero = allocator.get_data().iter().find(|&&x| x != 0).unwrap();
             assert_eq!(*first_non_zero, 62);
         }
+    }
+
+    #[test]
+    fn rounded_capacity_must_fit_isize() {
+        assert_eq!(
+            round_capacity(isize::MAX as usize, 1).unwrap(),
+            isize::MAX as usize
+        );
+        assert!(round_capacity(isize::MAX as usize, 2).is_err());
     }
 
     #[test]
@@ -617,7 +620,7 @@ pub mod scratch {
     pub struct ScratchAllocator<'a> {
         /// The [BumpAllocator] underneath [Self].
         ref_allocator: &'a BumpAllocator,
-        /// copy of both bump positions at the moment the scratch was created.
+        /// bump offset at the moment the scratch was created.
         checkpoint: Inner,
     }
 
@@ -643,8 +646,8 @@ pub mod scratch {
         /// the scratch could then make live allocations overlap.
         pub unsafe fn new(ref_allocator: &'a BumpAllocator) -> Self {
             // Inner is Copy, so this takes a snapshot without allocating any
-            // additional memory. restoring both fields later puts the bump
-            // allocator back at exactly this position.
+            // additional memory. restoring it later puts the bump allocator
+            // back at exactly this position.
             let ref_inner = unsafe { &mut *ref_allocator.inner.get() };
             let checkpoint = *ref_inner;
             Self {

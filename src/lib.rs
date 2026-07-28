@@ -53,32 +53,40 @@ pub mod bump;
 // and reuse the answer for every allocator constructed afterwards.
 static PAGE_SIZE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
 
-/// return the operating system's memory page size in bytes.
-fn get_page_size() -> usize {
-    *PAGE_SIZE.get_or_init(|| {
-        #[cfg(unix)]
+/// return the operating system's memory page size in bytes, or [AllocError] if unavailable.
+fn get_page_size() -> Result<usize, AllocError> {
+    #[cfg(unix)]
+    {
+        #[cfg(target_os = "macos")]
         {
-            #[cfg(target_os = "macos")]
-            unsafe {
-                libc::vm_page_size
-            }
-
-            #[cfg(not(target_os = "macos"))]
-            unsafe {
-                libc::sysconf(libc::_SC_PAGESIZE) as usize
-            }
+            Ok(*PAGE_SIZE.get_or_init(|| unsafe { libc::vm_page_size }))
         }
 
-        #[cfg(not(unix))]
+        #[cfg(not(target_os = "macos"))]
         {
-            #[cfg(target_os = "windows")]
-            unsafe {
+            if let Some(&page_size) = PAGE_SIZE.get() {
+                return Ok(page_size);
+            }
+
+            let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+            if page_size <= 0 {
+                return Err(AllocError);
+            }
+            Ok(*PAGE_SIZE.get_or_init(|| page_size as usize))
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        #[cfg(target_os = "windows")]
+        {
+            Ok(*PAGE_SIZE.get_or_init(|| unsafe {
                 let mut info = core::mem::zeroed();
                 winapi::um::sysinfoapi::GetSystemInfo(&mut info);
                 info.dwPageSize as usize
-            }
+            }))
         }
-    })
+    }
 }
 
 /// the three possible outcomes of checking an allocation against a memory
@@ -99,6 +107,7 @@ pub(crate) enum AlignmentResult {
 /// arena decides which region should receive an allocation.
 pub(crate) trait SmallocAllocator {
     /// return the capacity limit for the allocator
+    #[cfg(any(feature = "arena", test))]
     fn get_capacity(&self) -> usize;
 
     /// try fitting the layout in the allocator, and return the alignment offset
@@ -135,6 +144,7 @@ pub(crate) trait SmallocAllocator {
     fn get_non_zero_data_vec(&self) -> Vec<u8>;
 
     /// return the offset in the allocator's "current" data region.
+    #[cfg(any(all(feature = "arena", feature = "scratch"), test))]
     fn get_offset(&self) -> usize;
 }
 
@@ -170,97 +180,25 @@ fn calc_additional_alignment_offset(address: usize, alignment: usize) -> usize {
 #[cfg(test)]
 fn test_fill_vec_with_3elements<A: Allocator + SmallocAllocator>(allocator: &A) -> AVec<u64, &A> {
     let mut v: AVec<u64, _> = AVec::new_in(allocator);
-    let layout = std::alloc::Layout::for_value(&v);
 
     // now this reserve should also work, because the allocator should have
     // enough room to reserve 1 usize element
     let x = v.try_reserve_exact(3);
     assert!(x.is_ok(), "{:?}", x);
 
-    // since we are only adding 3 elements, which is below the reserved
-    // capacity, these pushes should just work, and we should find those numbers
-    // in the allocator data.
-    // important to note: the 500 is larger than u8::MAX, so it is going to be
-    // split into 244 and 1 (where the 1 is basically the integer division of
-    // 500 / 256
     let numbers_to_push = [42, 254, 500];
     for n in numbers_to_push {
         v.push(n);
     }
 
+    // compare the allocated bytes using the platform's native u64 layout.
+    // for 500, that includes its base-256 digits (244 and 1) in native order.
+    let expected = numbers_to_push.map(u64::to_ne_bytes).concat();
     let data = allocator.get_data();
+    let start = v.as_ptr().addr() - data.as_ptr().addr();
 
-    // if there is padding in the beginning of the data, we can measure that
-    // by just counting the zeros until we find the first element we
-    // pushed.
-    let front_padding = data
-        .iter()
-        .position(|&x| x == numbers_to_push[0] as u8)
-        .unwrap()
-        .saturating_sub(1);
-
-    // we can safely assert that this padding is definitely smaller than the
-    // alignment of the type we were allocating for.
-    assert!(
-        front_padding < layout.align(),
-        "front_padding = {:?}, align = {:?}",
-        front_padding,
-        layout.align()
-    );
-
-    // now that we reserved for 3 elements, the offset should be at 24 +
-    // whatever padding we have in the front
-    let current_offset = allocator.get_offset();
-    assert_eq!(
-        current_offset,
-        24 + front_padding,
-        "offset = {:?}",
-        current_offset
-    );
-
-    // iterating through the allocator backing data, we should be able to
-    // find the numbers we pushed. first, we should find `front_padding`
-    // number of zeros, then the first number we pushed, then
-    // `alignment - 1` zeroes, then the next number, more zeroes, then the
-    // last number, and lastly the `padding - front_padding` number of
-    // zeroes.
-    //
-    // padding = alignment - 1
-    // back_padding = padding - front_padding
-    // [ [0]*front_padding , 42, [0]*padding, 254, [0]*padding, 13, [0]*back_padding ]
-    let mut current_idx = 0;
-    assert!(data[current_idx..front_padding].iter().all(|&x| x == 0));
-
-    current_idx = front_padding;
-    assert!(data[current_idx] == numbers_to_push[0] as u8);
-
-    current_idx += 1;
-    let padding = layout.align() - 1;
-    assert!(data[current_idx..(current_idx + padding)]
-        .iter()
-        .all(|&x| x == 0));
-
-    current_idx += padding;
-    assert!(data[current_idx] == numbers_to_push[1] as u8);
-
-    current_idx += 1;
-    assert!(data[current_idx..(current_idx + padding)]
-        .iter()
-        .all(|&x| x == 0));
-
-    current_idx += padding;
-    // the element we pushed into the vec was larget than u8::MAX, so this
-    // should be the modulo with u8::MAX + 1 (== 256)
-    assert!(data[current_idx] == (numbers_to_push[2] % (u8::MAX as u64 + 1)) as u8);
-
-    current_idx += 1;
-    // since 500 only rolls over 256 once, this index should contain the
-    // integer division of 500 / 256
-    assert!(data[current_idx] == (numbers_to_push[2] / (u8::MAX as u64)) as u8);
-
-    // all remaining elements should be 0
-    current_idx += 1;
-    assert!(data[current_idx..].iter().all(|&x| x == 0));
+    assert_eq!(allocator.get_offset(), start + expected.len());
+    assert_eq!(&data[start..start + expected.len()], expected.as_slice());
 
     v
 }

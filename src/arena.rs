@@ -25,11 +25,10 @@ use crate::bump::BumpAllocator;
 ///
 /// whenever an allocation does not fit into the current region, the arena
 /// moves to the next existing region or attempts to add a new one. a new
-/// region's byte capacity is at least the requested layout size and normally
-/// twice the previous region's capacity. unusually large alignment padding can
-/// still require another growth attempt. unlike a [BumpAllocator], an arena can
-/// therefore keep adding regions, subject to address-size and operating-system
-/// allocation limits.
+/// region's byte capacity includes the requested layout size plus its maximum
+/// alignment padding and is normally twice the previous region's capacity. one
+/// new region therefore always fits the request, subject to address-size and
+/// operating-system allocation limits.
 ///
 /// individual deallocations are still no-ops. memory remains owned by the
 /// arena until [`ArenaAllocator::reset`] discards old regions or the arena is
@@ -105,10 +104,18 @@ unsafe impl Allocator for ArenaAllocator {
                             // region before asking the OS for another one.
                             Some(next) => next,
                             None => {
-                                // the 2* is to make sure that this layout
-                                // definitely fits, even with alignment in mind
-                                let new_region_capacity =
-                                    layout.size().max(2 * current.as_ref().get_capacity());
+                                // A mapping base may require every possible
+                                // byte of alignment padding, so reserve it all.
+                                let required_capacity = layout
+                                    .size()
+                                    .checked_add(layout.align() - 1)
+                                    .ok_or(AllocError)?;
+                                let doubled_capacity = current
+                                    .as_ref()
+                                    .get_capacity()
+                                    .checked_mul(2)
+                                    .ok_or(AllocError)?;
+                                let new_region_capacity = required_capacity.max(doubled_capacity);
                                 let new_region_ptr = Region::new_ptr(new_region_capacity)?;
 
                                 current.as_mut().next = Some(new_region_ptr);
@@ -137,8 +144,8 @@ impl ArenaAllocator {
     /// Construct a new arena allocator with at minimum 1 memory page of
     /// capacity.
     ///
-    /// This may return an [AllocError] if allocating the first arena region
-    /// failed.
+    /// This may return an [AllocError] if the page size is unavailable or the
+    /// first arena region cannot be allocated.
     pub fn new() -> Result<Self, AllocError> {
         Self::new_with_min_pages(1)
     }
@@ -146,24 +153,18 @@ impl ArenaAllocator {
     /// Construct a new arena allocator with at minimum `n_pages` memory pages
     /// of capacity.
     ///
-    /// This may return an [AllocError] if allocating the first arena region
-    /// failed.
+    /// This may return an [AllocError] if the page size is unavailable or the
+    /// first arena region cannot be allocated.
     pub fn new_with_min_pages(n_pages: usize) -> Result<Self, AllocError> {
-        let bytes = get_page_size().saturating_mul(n_pages);
-        if bytes == usize::MAX {
-            panic!(
-                "During BumpAllocator::new_with_pages: page size * n_pages \
-must not reach or exceed usize::MAX"
-            );
-        }
+        let bytes = get_page_size()?.checked_mul(n_pages).ok_or(AllocError)?;
         Self::new_with_min_bytes(bytes)
     }
 
     /// Construct a new arena allocator with at minimum `bytes` worth of
     /// capacity.
     ///
-    /// This may return an [AllocError] if allocating the first arena region
-    /// failed.
+    /// This may return an [AllocError] if the page size is unavailable or the
+    /// first arena region cannot be allocated.
     pub fn new_with_min_bytes(bytes: usize) -> Result<Self, AllocError> {
         let region: NonNull<Region> = Region::new_ptr(bytes)?;
         Ok(Self {
@@ -267,6 +268,7 @@ impl Drop for ArenaAllocator {
 }
 
 impl SmallocAllocator for ArenaAllocator {
+    #[cfg(any(feature = "arena", test))]
     fn get_capacity(&self) -> usize {
         let mut cap;
 
@@ -320,6 +322,7 @@ impl SmallocAllocator for ArenaAllocator {
         }
     }
 
+    #[cfg(any(all(feature = "arena", feature = "scratch"), test))]
     fn get_offset(&self) -> usize {
         unsafe { self.get_current_region().as_ref().get_offset() }
     }
@@ -387,6 +390,7 @@ impl Region {
 }
 
 impl SmallocAllocator for Region {
+    #[cfg(any(feature = "arena", test))]
     fn get_capacity(&self) -> usize {
         self.allocator.get_capacity()
     }
@@ -413,16 +417,9 @@ impl SmallocAllocator for Region {
         self.allocator.get_non_zero_data_vec()
     }
 
+    #[cfg(any(all(feature = "arena", feature = "scratch"), test))]
     fn get_offset(&self) -> usize {
         self.allocator.get_offset()
-    }
-}
-
-impl Drop for Region {
-    fn drop(&mut self) {
-        if let Some(next) = &mut self.next {
-            Self::recurse_dealloc(next);
-        }
     }
 }
 
@@ -431,13 +428,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn grown_region_reserves_worst_case_alignment_padding() {
+        let arena = ArenaAllocator::new_with_min_pages(1).unwrap();
+        let page_size = get_page_size().unwrap();
+
+        arena
+            .allocate(Layout::from_size_align(page_size, 1).unwrap())
+            .unwrap();
+        let layout = Layout::from_size_align(page_size, page_size.checked_mul(2).unwrap()).unwrap();
+        arena.allocate(layout).unwrap();
+
+        assert_eq!(arena.get_region_count(), 2);
+        let new_region_capacity = unsafe { arena.get_current_region().as_ref().get_capacity() };
+        assert!(new_region_capacity >= layout.size().checked_add(layout.align() - 1).unwrap());
+    }
+
+    #[test]
     fn test() {
         let mut arena = ArenaAllocator::new().unwrap();
-        let page_size = get_page_size();
+        let page_size = get_page_size().unwrap();
         assert_eq!(arena.get_capacity(), page_size);
         assert_eq!(arena.get_region_count(), 1);
 
-        let elements_per_page = get_page_size() / 8;
+        let elements_per_page = get_page_size().unwrap() / 8;
         {
             // this copy pasted from bump::tests::test_small_alloc_success_large_fails()
             let mut v = test_fill_vec_with_3elements(&arena);
@@ -447,8 +460,8 @@ mod tests {
             let x = v.try_reserve_exact(maximum_additional_elements);
             assert!(x.is_ok(), "{:?}", x);
 
-            for i in 0..v.len() {
-                v[i] = i as u64;
+            for (i, value) in v.iter_mut().enumerate() {
+                *value = i as u64;
             }
             for i in v.len()..(elements_per_page - old_capacity) {
                 v.push(i as u64);
@@ -721,8 +734,8 @@ pub mod scratch {
             // scratch allocation can be large enough to grow the arena. those
             // new regions are kept so that later scratches can reuse them,
             // rather than requesting the same memory from the OS again.
-            let allocation_larger_than_first_region = 2 * get_page_size();
-            let allocation_larger_than_second_region = 4 * get_page_size();
+            let allocation_larger_than_first_region = 2 * get_page_size().unwrap();
+            let allocation_larger_than_second_region = 4 * get_page_size().unwrap();
             let first_large_allocation: *const u8;
             let second_large_allocation: *const u8;
             {
