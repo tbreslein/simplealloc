@@ -236,21 +236,17 @@ fn test_fill_vec_with_3elements<A: Allocator + SmallocAllocator>(allocator: &A) 
 
     current_idx += 1;
     let padding = layout.align() - 1;
-    assert!(
-        data[current_idx..(current_idx + padding)]
-            .iter()
-            .all(|&x| x == 0)
-    );
+    assert!(data[current_idx..(current_idx + padding)]
+        .iter()
+        .all(|&x| x == 0));
 
     current_idx += padding;
     assert!(data[current_idx] == numbers_to_push[1] as u8);
 
     current_idx += 1;
-    assert!(
-        data[current_idx..(current_idx + padding)]
-            .iter()
-            .all(|&x| x == 0)
-    );
+    assert!(data[current_idx..(current_idx + padding)]
+        .iter()
+        .all(|&x| x == 0));
 
     current_idx += padding;
     // the element we pushed into the vec was larget than u8::MAX, so this
