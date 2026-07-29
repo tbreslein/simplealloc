@@ -11,7 +11,7 @@
 //!
 //! - [`bump::BumpAllocator`] owns one fixed-size memory chunk and moves an
 //!   offset forward for every allocation
-//! - [`arena::ArenaAllocator`] links several bump allocators together, adding a
+//! - `arena::ArenaAllocator` links several bump allocators together, adding a
 //!   larger one whenever the current region fills up
 //!
 //! both allocators intentionally make individual deallocation a no-op. reset
@@ -22,6 +22,32 @@
 //! stable Rust uses the allocator traits and collections from
 //! [`allocator_api2`]. enabling the `nightly` feature switches the allocator
 //! implementations to the equivalent API in `std`.
+//!
+//! ## Glossary
+//!
+//! - **allocation layout**: a [`Layout`] describing the size and alignment of
+//!   a requested block. used by [`Allocator::allocate`] and by the internal
+//!   alignment calculations in `bump` and `arena`.
+//! - **size vs alignment**: size is how many bytes the block occupies;
+//!   alignment is the power-of-two address boundary the block's start must be a
+//!   multiple of. see `calc_additional_alignment_offset`.
+//! - **page and mapping**: the operating system's unit of physical memory. the
+//!   allocators request whole pages through `mmap`/`VirtualAlloc` and release
+//!   them through `munmap`/`VirtualFree`.
+//! - **bump cursor/offset**: the byte distance from `base_ptr` to the next
+//!   allocation. advancing it is the only mutable state of a
+//!   [`bump::BumpAllocator`].
+//! - **region**: a `Region` node wrapping one [`bump::BumpAllocator`] in an
+//!   `ArenaAllocator`.
+//! - **arena**: `ArenaAllocator`, a linked list of regions that grows on demand.
+//! - **checkpoint and rollback**: a scratch allocator records the current
+//!   region/offset; resetting or dropping it restores that position.
+//! - **initialized vs uninitialized storage**: mapping does not create Rust
+//!   references; slices are only constructed over memory that has been written
+//!   through valid pointers.
+//! - **pointer provenance**: a raw pointer's permission to access a specific
+//!   allocation. the allocators keep provenance tied to the original mapping
+//!   pointer and only offset within it.
 
 #![cfg_attr(feature = "nightly", feature(allocator_api))]
 
@@ -52,6 +78,9 @@ pub mod bump;
 // the page size cannot change while the process is running, so ask the OS once
 // and reuse the answer for every allocator constructed afterwards.
 static PAGE_SIZE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+
+#[cfg(not(any(unix, windows)))]
+compile_error!("smalloc only supports Unix and Windows targets");
 
 /// return the operating system's memory page size in bytes, or [AllocError] if unavailable.
 fn get_page_size() -> Result<usize, AllocError> {
@@ -105,6 +134,11 @@ pub(crate) enum AlignmentResult {
 /// this is an internal companion to [`Allocator`]. keeping the bookkeeping in
 /// one place lets the bump allocator do the actual pointer arithmetic while an
 /// arena decides which region should receive an allocation.
+///
+/// every implementor manages one contiguous mapping described by a base
+/// pointer and a fixed capacity. the invariant is that the next allocation,
+/// including any alignment padding, fits inside that capacity and every
+/// pointer offset stays within `isize::MAX` bytes of the base pointer.
 pub(crate) trait SmallocAllocator {
     /// return the capacity limit for the allocator
     #[cfg(any(feature = "arena", test))]

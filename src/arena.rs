@@ -58,6 +58,9 @@ use crate::bump::BumpAllocator;
 /// arena.reset();
 /// ```
 pub struct ArenaAllocator {
+    // ownership invariant: `head` owns the entire linked list. `current` is a
+    // non-owning pointer to the region that receives the next allocation.
+    // resetting keeps the tail region and releases every earlier region.
     /// the list pointers change through [`Allocator::allocate`], which only
     /// gives us a shared reference to the arena. [UnsafeCell] provides the
     /// interior mutability needed for that bookkeeping and also prevents the
@@ -86,11 +89,14 @@ unsafe impl Allocator for ArenaAllocator {
             // we allocate a new region, set that as the current region, and
             // then we loop around to try allocating again.
             loop {
-                match current.as_ref().try_calc_alignment_offset(layout) {
+                match current.as_ref().allocator.try_calc_alignment_offset(layout) {
                     // the current region has sufficient space, so we can
                     // allocate into it.
                     AlignmentResult::Offset(x) => {
-                        return Ok(current.as_ref().allocate_into_chunk(x, layout.size()));
+                        return Ok(current
+                            .as_ref()
+                            .allocator
+                            .allocate_into_chunk(x, layout.size()));
                     }
 
                     // the current region does not have sufficient space, so we
@@ -104,14 +110,20 @@ unsafe impl Allocator for ArenaAllocator {
                             // region before asking the OS for another one.
                             Some(next) => next,
                             None => {
-                                // A mapping base may require every possible
-                                // byte of alignment padding, so reserve it all.
+                                // a mapping base may require up to
+                                // `align - 1` bytes of padding before the
+                                // allocation itself, so reserve worst-case
+                                // padding plus the requested size.
                                 let required_capacity = layout
                                     .size()
                                     .checked_add(layout.align() - 1)
                                     .ok_or(AllocError)?;
+                                // geometric growth keeps amortized region
+                                // creation cost constant and makes recursion
+                                // during teardown shallow.
                                 let doubled_capacity = current
                                     .as_ref()
+                                    .allocator
                                     .get_capacity()
                                     .checked_mul(2)
                                     .ok_or(AllocError)?;
@@ -180,7 +192,7 @@ impl ArenaAllocator {
     ///
     /// in effect, this "clears" the arena while keeping its largest and most
     /// recently allocated memory chunk around for reuse. all earlier regions
-    /// are released.
+    /// are unmapped, so their memory is released to the operating system.
     ///
     /// the bytes in the retained region are not zeroed. resetting only moves
     /// its bump pointer back to the beginning, allowing later allocations to
@@ -274,10 +286,10 @@ impl SmallocAllocator for ArenaAllocator {
 
         unsafe {
             let mut current_region: *mut Region = self.get_head_as_ptr();
-            cap = (*current_region).get_capacity();
+            cap = (*current_region).allocator.get_capacity();
             while let Some(next) = (*current_region).next {
                 current_region = next.as_ptr();
-                cap += (*current_region).get_capacity();
+                cap += (*current_region).allocator.get_capacity();
             }
         }
 
@@ -288,6 +300,7 @@ impl SmallocAllocator for ArenaAllocator {
         unsafe {
             self.get_current_region()
                 .as_ref()
+                .allocator
                 .try_calc_alignment_offset(layout)
         }
     }
@@ -300,23 +313,24 @@ impl SmallocAllocator for ArenaAllocator {
         unsafe {
             self.get_current_region()
                 .as_ref()
+                .allocator
                 .allocate_into_chunk(alloc_start_offset, size)
         }
     }
 
     #[cfg(test)]
     fn get_data(&self) -> &[u8] {
-        unsafe { self.get_current_region().as_ref().get_data() }
+        unsafe { self.get_current_region().as_ref().allocator.get_data() }
     }
 
     #[cfg(test)]
     fn get_non_zero_data_vec(&self) -> Vec<u8> {
         unsafe {
             let mut current_region: *mut Region = self.get_head_as_ptr();
-            let mut v = (*current_region).get_non_zero_data_vec();
+            let mut v = (*current_region).allocator.get_non_zero_data_vec();
             while let Some(next) = (*current_region).next {
                 current_region = next.as_ptr();
-                v.extend((*current_region).get_non_zero_data_vec());
+                v.extend((*current_region).allocator.get_non_zero_data_vec());
             }
             v
         }
@@ -324,7 +338,7 @@ impl SmallocAllocator for ArenaAllocator {
 
     #[cfg(any(all(feature = "arena", feature = "scratch"), test))]
     fn get_offset(&self) -> usize {
-        unsafe { self.get_current_region().as_ref().get_offset() }
+        unsafe { self.get_current_region().as_ref().allocator.get_offset() }
     }
 }
 
@@ -332,8 +346,12 @@ impl SmallocAllocator for ArenaAllocator {
 /// and this struct is a node in the list.
 ///
 /// This is the work horse of the arena, managing its own piece of memory, and
-/// optionally pointing to the next node.
-#[repr(align(64))]
+/// optionally pointing to the next node. the header is allocated separately
+/// from its mapping so the linked-list pointer stays valid even when the
+/// contained bump allocator is manually released.
+///
+/// `BumpAllocator` already carries a cache-line alignment constraint, so the
+/// whole `Region` inherits that alignment without an additional `repr(align)`.
 struct Region {
     allocator: BumpAllocator,
     next: Option<NonNull<Region>>,
@@ -346,7 +364,8 @@ impl Region {
     ///
     /// the bump allocator owns the large page-backed memory chunk while the
     /// much smaller region header is allocated separately so it can remain at
-    /// a stable address inside the linked list.
+    /// a stable address inside the linked list. the allocator is constructed
+    /// first so its `Drop` runs automatically if header allocation fails.
     fn new_ptr(bytes: usize) -> Result<NonNull<Region>, AllocError> {
         // create the allocator first so it is automatically dropped if
         // allocating the region header fails.
@@ -389,40 +408,6 @@ impl Region {
     }
 }
 
-impl SmallocAllocator for Region {
-    #[cfg(any(feature = "arena", test))]
-    fn get_capacity(&self) -> usize {
-        self.allocator.get_capacity()
-    }
-
-    fn try_calc_alignment_offset(&self, layout: Layout) -> AlignmentResult {
-        self.allocator.try_calc_alignment_offset(layout)
-    }
-
-    unsafe fn allocate_into_chunk(
-        &self,
-        alloc_start_offset: usize,
-        size: usize,
-    ) -> std::ptr::NonNull<[u8]> {
-        unsafe { self.allocator.allocate_into_chunk(alloc_start_offset, size) }
-    }
-
-    #[cfg(test)]
-    fn get_data(&self) -> &[u8] {
-        self.allocator.get_data()
-    }
-
-    #[cfg(test)]
-    fn get_non_zero_data_vec(&self) -> Vec<u8> {
-        self.allocator.get_non_zero_data_vec()
-    }
-
-    #[cfg(any(all(feature = "arena", feature = "scratch"), test))]
-    fn get_offset(&self) -> usize {
-        self.allocator.get_offset()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -439,69 +424,69 @@ mod tests {
         arena.allocate(layout).unwrap();
 
         assert_eq!(arena.get_region_count(), 2);
-        let new_region_capacity = unsafe { arena.get_current_region().as_ref().get_capacity() };
+        let new_region_capacity =
+            unsafe { arena.get_current_region().as_ref().allocator.get_capacity() };
         assert!(new_region_capacity >= layout.size().checked_add(layout.align() - 1).unwrap());
     }
 
     #[test]
-    fn test() {
+    fn arena_grows_and_reuses_regions() {
         let mut arena = ArenaAllocator::new().unwrap();
         let page_size = get_page_size().unwrap();
-        assert_eq!(arena.get_capacity(), page_size);
         assert_eq!(arena.get_region_count(), 1);
 
-        let elements_per_page = get_page_size().unwrap() / 8;
+        // fill the first region exactly. the OS returns page-aligned mappings,
+        // so a page-sized allocation with page alignment consumes one region.
+        let first_layout = Layout::from_size_align(page_size, page_size).unwrap();
+        let first_ptr = arena.allocate(first_layout).unwrap();
+        assert_eq!(first_ptr.as_ptr().addr() % page_size, 0);
+        assert_eq!(arena.get_region_count(), 1);
+        assert_eq!(arena.get_offset(), page_size);
+
+        // this request does not fit, so the arena adds a second region whose
+        // capacity is at least twice the first region's capacity.
+        let second_layout = Layout::from_size_align(page_size, page_size).unwrap();
+        let second_ptr = arena.allocate(second_layout).unwrap();
+        assert_eq!(second_ptr.as_ptr().addr() % page_size, 0);
+        assert_eq!(arena.get_region_count(), 2);
+
+        let new_region_capacity =
+            unsafe { arena.get_current_region().as_ref().allocator.get_capacity() };
+        assert!(new_region_capacity >= 2 * page_size);
+        assert_ne!(first_ptr.as_ptr().addr(), second_ptr.as_ptr().addr());
+
+        // a rejected allocation must leave the allocator state unchanged.
+        // `isize::MAX` bytes cannot be rounded up to a valid page-backed
+        // capacity, so the arena fails before it can create a new region.
+        let too_large = Layout::from_size_align(isize::MAX as usize, 1).unwrap();
+        let offset_before = arena.get_offset();
+        assert!(arena.allocate(too_large).is_err());
+        assert_eq!(arena.get_offset(), offset_before);
+
+        // reset keeps only the largest region and makes it reusable.
+        arena.reset();
+        assert_eq!(arena.get_region_count(), 1);
+        assert_eq!(arena.get_capacity(), new_region_capacity);
+        assert_eq!(arena.get_offset(), 0);
+
+        // reusing the same layout after reset should give the same address.
+        let reused_ptr = arena.allocate(second_layout).unwrap();
+        assert_eq!(reused_ptr.as_ptr().addr(), second_ptr.as_ptr().addr());
+    }
+
+    #[test]
+    fn arena_works_with_collections() {
+        // end-to-end usability test: collections can use the arena, but we do
+        // not assert any allocator invariants that depend on Vec growth policy.
+        let mut arena = ArenaAllocator::new().unwrap();
+
         {
-            // this copy pasted from bump::tests::test_small_alloc_success_large_fails()
-            let mut v = test_fill_vec_with_3elements(&arena);
-            let old_capacity = v.capacity();
-            let maximum_additional_elements = elements_per_page - 2 * old_capacity;
-
-            let x = v.try_reserve_exact(maximum_additional_elements);
-            assert!(x.is_ok(), "{:?}", x);
-
-            for (i, value) in v.iter_mut().enumerate() {
-                *value = i as u64;
-            }
-            for i in v.len()..(elements_per_page - old_capacity) {
-                v.push(i as u64);
-            }
-            assert_eq!(arena.get_region_count(), 1);
-
-            // the bump allocator test would now fail, because it cannot grow
-            // past it's first region
-            v.push(v.len() as u64);
-            assert_eq!(arena.get_region_count(), 2);
-
-            // the capacity has now grown to 3 pages, because each time the
-            // arena grows, it takes the max between the size of the layout to
-            // be allocated and double of the last region's capacity. since
-            // vec's grow with a factor of at max 2, it's size will be increased
-            // to at max two pages. but the first region's capacity is a also a
-            // page, so by that metric the new region's capacity must be 2
-            // memory pages as well.
-            // that + the original 1 page capacity obviously adds up to 3 pages.
-            //
-            // note that vec's growing by a factor of 2 is an implementation
-            // detail that isn't garantueed. but I would be very surprised if at
-            // some point in the future it was changed to something larger than
-            // 2.
-            assert_eq!(arena.get_capacity(), 3 * page_size);
-
-            v.push(v.len() as u64);
-            assert_eq!(arena.get_capacity(), 3 * page_size);
-
-            let result: Vec<u64> = Vec::from_iter(v.iter().copied());
-            let expected: Vec<u64> = Vec::from_iter(0u64..(v.len() as u64));
-            assert_eq!(result, expected);
+            let mut v: AVec<u64, _> = AVec::new_in(&arena);
+            v.extend([1, 2, 3, 4, 5]);
+            assert_eq!(&v[..], &[1, 2, 3, 4, 5]);
         }
 
         arena.reset();
-        // after the reset, we only keep the largest region, which, as we
-        // discussed earlier, has a capacity of 2 pages
-        assert_eq!(arena.get_region_count(), 1);
-        assert_eq!(arena.get_capacity(), 2 * page_size);
-        assert_eq!(arena.get_offset(), 0);
     }
 }
 
@@ -553,7 +538,13 @@ pub mod scratch {
     /// the scratch constructor is unsafe because borrowing an arena through a
     /// shared reference does not prevent someone from allocating through the
     /// arena directly. while a scratch exists, all new allocations must go
-    /// through that scratch and no sibling scratch may use the same arena. see
+    /// through that scratch and no sibling scratch may use the same arena.
+    ///
+    /// every allocation made through the scratch, including raw pointers
+    /// returned by [`Allocator::allocate`], must stop being used before the
+    /// scratch is reset or dropped. [`Drop`] performs an implicit reset.
+    /// raw blocks do not carry a Rust borrow, so the compiler cannot enforce
+    /// this rule; it is the caller's responsibility. see
     /// [`ScratchAllocator::new`] for the complete requirements.
     ///
     /// # Usage
@@ -611,7 +602,8 @@ pub mod scratch {
         ///
         /// # Safety
         ///
-        /// while this scratch allocator exists:
+        /// the scratch requires exclusive control of the backing arena's
+        /// allocation cursor. while this scratch exists:
         ///
         /// - do not allocate through the underlying arena directly
         /// - do not reset the underlying arena
@@ -619,17 +611,23 @@ pub mod scratch {
         /// - do not trigger reallocations of collections which use the
         ///   underlying arena directly
         ///
-        /// in other words, this scratch needs exclusive control over the
-        /// arena's allocation cursor. violating that rule can move the arena
-        /// independently of the checkpoint. resetting the scratch could then
-        /// make live allocations overlap or point into memory which is
-        /// considered free.
+        /// in other words, do not move the arena's cursor independently of
+        /// the scratch. violating that rule can make live allocations overlap
+        /// or point into memory which is considered free when the scratch is
+        /// reset.
+        ///
+        /// every allocation made through the scratch, including raw pointers
+        /// returned by [`Allocator::allocate`], must stop being used before the
+        /// scratch is reset or dropped. [`Drop`] performs an implicit reset,
+        /// returning the arena to the saved checkpoint. raw blocks do not
+        /// carry a Rust borrow, so the compiler cannot enforce this rule; it is
+        /// the caller's responsibility.
         pub unsafe fn new(ref_allocator: &'a ArenaAllocator) -> Self {
             unsafe {
                 // the region pointer identifies the memory chunk and the
                 // offset identifies the first byte the scratch may reuse.
                 let ptr = ref_allocator.get_current_region();
-                let offset = ptr.as_ref().get_offset();
+                let offset = ptr.as_ref().allocator.get_offset();
                 Self {
                     ref_allocator,
                     checkpoint: Checkpoint { ptr, offset },
@@ -643,9 +641,11 @@ pub mod scratch {
         /// this requires a mutable reference, so the borrow checker prevents a
         /// reset while a collection still borrows the scratch. raw blocks from
         /// [`Allocator::allocate`] are not tied to that borrow and must no
-        /// longer be used when resetting. regions added by the scratch are
-        /// retained and have their offsets reset for reuse rather than being
-        /// deallocated.
+        /// longer be used when resetting.
+        ///
+        /// regions added by the scratch stay linked after the rollback. their
+        /// offsets are reset to zero, turning them into reusable memory for
+        /// later allocations instead of returning them to the OS.
         pub fn reset(&mut self) {
             unsafe {
                 // reset current back to the checkpoint, making every piece of

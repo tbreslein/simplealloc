@@ -2,6 +2,11 @@
 name = "smalloc"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.91.1"
+description = "small allocators for learning how Rust's allocator API fits together"
+license = "MIT"
+repository = "https://codeberg.org/tbreslein/smalloc"
+homepage = "https://codeberg.org/tbreslein/smalloc"
 
 [dependencies]
 allocator-api2 = "0.4.0"
