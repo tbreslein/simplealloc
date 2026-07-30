@@ -91,6 +91,22 @@ use std::{alloc::Layout, cell::UnsafeCell, ptr::NonNull};
 /// // reset said allocator
 /// allocator.reset();
 /// ```
+/// ## Safety notes
+///
+/// `Allocator::allocate` returns raw, uninitialized bytes. it does not call any
+/// constructor or destructor for you. if you place an object directly into the
+/// allocator's memory and forget to drop it, its resources (and any
+/// heap-allocated memory it owns) will leak.
+///
+/// Allocator-aware collections such as `Vec::new_in` or `Box::new_in` run the
+/// correct `Drop` implementations for their contents, but the allocator itself
+/// still does not reclaim individual blocks. when a collection reallocates,
+/// the old buffer is left behind and only becomes reusable after a reset.
+///
+/// Types that heap-allocate internally, like `String` or `Vec`, use the global
+/// allocator for their inner buffers unless you construct them with the arena
+/// allocator. only the object header lives in the bump allocator's chunk by
+/// default.
 // to align the whole struct to the size of a cache line. this prevents false
 // sharing from this allocator, by making sure that nothing else sits on the
 // same cache line. otherwise, if the allocator shared a cache line with other

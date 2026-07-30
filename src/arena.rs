@@ -35,6 +35,14 @@ use crate::bump::BumpAllocator;
 /// dropped. this gives allocations the same cheap fast path as a bump
 /// allocator, at the cost of having no fixed upper bound on memory usage.
 ///
+/// ## Caveats
+///
+/// All notes from [`bump::BumpAllocator`](crate::bump::BumpAllocator) apply
+/// here: allocations are uninitialized, individual deallocation is a no-op,
+/// and objects that internally heap-allocate keep their inner buffers on the
+/// global allocator unless explicitly constructed with the arena. growing
+/// collections can waste space in older regions until a reset.
+///
 /// ```
 /// # #![cfg_attr(feature = "nightly", feature(allocator_api))]
 /// use smalloc::arena::ArenaAllocator;

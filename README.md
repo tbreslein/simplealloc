@@ -51,6 +51,38 @@ allocator.reset();
 documentation for more examples, including the growable `ArenaAllocator` and
 the `scratch` feature.
 
+## caveats
+
+`Allocator::allocate` returns raw, uninitialized bytes. the allocator does not
+call `new()`, `Default::default()`, or any other constructor, and it does not
+run destructors when the arena is reset. use `Box::new_in`, `Vec::new_in`, or
+other allocator-aware collections so their own `Drop` implementations run and
+clean up the resources they own.
+
+objects that themselves heap-allocate (for example `String`, `Vec`, or
+`HashMap`) store their internal buffer on the global allocator by default,
+even when the object header lives inside a `BumpAllocator` or
+`ArenaAllocator`. to keep those buffers inside the arena as well, construct the
+inner collection with the same allocator:
+
+```rust
+use allocator_api2::vec::Vec;
+use smalloc::bump::BumpAllocator;
+
+let allocator = BumpAllocator::new_with_pages(1).unwrap();
+
+// the String header is in the arena, but its character buffer is on the global heap
+let s = Box::new_in(String::from("hello"), &allocator);
+
+// both the Vec header and its buffer are inside the arena
+let mut v: Vec<u64, _> = Vec::new_in(&allocator);
+v.extend([1, 2, 3]);
+```
+
+because individual deallocation is a no-op, a growing collection that
+reallocates leaves its old buffer behind in the arena. that memory becomes
+unreachable until the next reset. pre-reserving capacity avoids this waste.
+
 ## platform support
 
 - Unix targets using `mmap`/`munmap` (Linux and macOS are tested explicitly)
