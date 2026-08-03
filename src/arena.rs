@@ -37,7 +37,7 @@ use crate::bump::BumpAllocator;
 ///
 /// ## Caveats
 ///
-/// All notes from [`bump::BumpAllocator`](crate::bump::BumpAllocator) apply
+/// All notes from [`bump::BumpAllocator`] apply
 /// here: allocations are uninitialized, individual deallocation is a no-op,
 /// and objects that internally heap-allocate keep their inner buffers on the
 /// global allocator unless explicitly constructed with the arena. growing
