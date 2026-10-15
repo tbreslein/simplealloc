@@ -19,9 +19,9 @@
 //! its backing storage. the `scratch` feature adds scoped checkpoints which
 //! automatically reset when they are dropped.
 //!
-//! stable Rust uses the allocator traits and collections from
-//! [`allocator_api2`]. enabling the `nightly` feature switches the allocator
-//! implementations to the equivalent API in `std`.
+//! smalloc targets Rust 1.100 and uses the stable allocator API from
+//! [`std::alloc`]: the [`Allocator`] trait and allocator-aware collections
+//! such as [`Vec::new_in`].
 //!
 //! ## Glossary
 //!
@@ -49,20 +49,7 @@
 //!   allocation. the allocators keep provenance tied to the original mapping
 //!   pointer and only offset within it.
 
-#![cfg_attr(feature = "nightly", feature(allocator_api))]
-
-#[cfg(not(feature = "nightly"))]
-use allocator_api2::alloc::{AllocError, Allocator};
-
-// small convenience for writing tests
-#[cfg(all(not(feature = "nightly"), test))]
-type AVec<T, A> = allocator_api2::vec::Vec<T, A>;
-#[cfg(all(feature = "nightly", test))]
-type AVec<T, A> = std::vec::Vec<T, A>;
-
-use std::alloc::Layout;
-#[cfg(feature = "nightly")]
-use std::alloc::{AllocError, Allocator};
+use std::alloc::{AllocError, Allocator, Layout};
 
 /// a growable allocator made from a linked list of bump allocator regions.
 #[cfg(feature = "arena")]
@@ -212,8 +199,8 @@ fn calc_additional_alignment_offset(address: usize, alignment: usize) -> usize {
 /// small function for testing purposes, to prepare and fill a vector alongside
 /// some sanity checks.
 #[cfg(test)]
-fn test_fill_vec_with_3elements<A: Allocator + SmallocAllocator>(allocator: &A) -> AVec<u64, &A> {
-    let mut v: AVec<u64, _> = AVec::new_in(allocator);
+fn test_fill_vec_with_3elements<A: Allocator + SmallocAllocator>(allocator: &A) -> Vec<u64, &A> {
+    let mut v: Vec<u64, _> = Vec::new_in(allocator);
 
     // now this reserve should also work, because the allocator should have
     // enough room to reserve 1 usize element

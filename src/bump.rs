@@ -11,19 +11,13 @@ use std::{alloc::Layout, cell::UnsafeCell, ptr::NonNull};
 /// A linear bump allocator with a fixed runtime-size.
 ///
 /// ```
-/// # #![cfg_attr(feature = "nightly", feature(allocator_api))]
 /// use smalloc::bump::BumpAllocator;
-///
-/// #[cfg(not(feature = "nightly"))]
-/// type AVec<T, A> = allocator_api2::vec::Vec<T, A>;
-/// #[cfg(feature = "nightly")]
-/// type AVec<T, A> = std::vec::Vec<T, A>;
 ///
 /// // Construct a new BumpAllocator with a capacity of at least 32 bytes.
 /// // NOTE: the allocated memory is always rounded up to a full memory page.
 /// let allocator = BumpAllocator::new_with_bytes(32).unwrap();
 ///
-/// let mut v: AVec<u64, _> = AVec::new_in(allocator);
+/// let mut v: Vec<u64, _> = Vec::new_in(allocator);
 /// v.push(42);
 /// v.push(420);
 ///
@@ -57,13 +51,7 @@ use std::{alloc::Layout, cell::UnsafeCell, ptr::NonNull};
 /// Speaking of resets, here is an example for how to use that!
 ///
 /// ```
-/// # #![cfg_attr(feature = "nightly", feature(allocator_api))]
 /// use smalloc::bump::BumpAllocator;
-///
-/// #[cfg(not(feature = "nightly"))]
-/// type AVec<T, A> = allocator_api2::vec::Vec<T, A>;
-/// #[cfg(feature = "nightly")]
-/// type AVec<T, A> = std::vec::Vec<T, A>;
 ///
 /// // if you want to be able to reset the allocator, you need to mark it
 /// // mutable, which means that any allocations into this allocator need to
@@ -79,7 +67,7 @@ use std::{alloc::Layout, cell::UnsafeCell, ptr::NonNull};
 ///
 ///     // this vector now holds a shared reference to the allocator, preventing
 ///     // use from performing any action that requires a mutable reference
-///     let mut v: AVec<u64, _> = AVec::new_in(&allocator);
+///     let mut v: Vec<u64, _> = Vec::new_in(&allocator);
 ///     v.push(42);
 ///     v.push(420);
 ///
@@ -470,7 +458,7 @@ mod tests {
         // exact same type we used earlier, because otherwise we might get a
         // different number of front padded zeroes.
         {
-            let mut v: AVec<u64, _> = AVec::with_capacity_in(elements_per_page, &allocator);
+            let mut v: Vec<u64, _> = Vec::with_capacity_in(elements_per_page, &allocator);
             v.push(62);
 
             let first_non_zero = allocator.get_data().iter().find(|&&x| x != 0).unwrap();
@@ -530,14 +518,14 @@ mod tests {
         let allocator = BumpAllocator::new_with_bytes(64).unwrap();
 
         {
-            let mut v: AVec<u64, _> = AVec::new_in(&allocator);
+            let mut v: Vec<u64, _> = Vec::new_in(&allocator);
             v.push(62);
 
             let first_non_zero_idx: usize =
                 allocator.get_data().iter().position(|&x| x != 0).unwrap();
             assert_eq!(allocator.get_data()[first_non_zero_idx], 62);
 
-            let mut w: AVec<u64, _> = AVec::new_in(&allocator);
+            let mut w: Vec<u64, _> = Vec::new_in(&allocator);
             w.push(101);
 
             // NOTE: .position() is always relative to the actualy slice!
@@ -603,19 +591,13 @@ pub mod scratch {
     /// # Usage
     ///
     /// ```
-    /// # #![cfg_attr(feature = "nightly", feature(allocator_api))]
     /// use smalloc::bump::BumpAllocator;
     /// use smalloc::bump::scratch::ScratchAllocator;
-    ///
-    /// #[cfg(not(feature = "nightly"))]
-    /// type AVec<T, A> = allocator_api2::vec::Vec<T, A>;
-    /// #[cfg(feature = "nightly")]
-    /// type AVec<T, A> = std::vec::Vec<T, A>;
     ///
     /// // Construct a new BumpAllocator with 2 memory pages of capacity
     /// let bump_allocator = BumpAllocator::new_with_pages(2).unwrap();
     ///
-    /// let mut v: AVec<u64, _> = AVec::new_in(&bump_allocator);
+    /// let mut v: Vec<u64, _> = Vec::new_in(&bump_allocator);
     /// v.push(42);
     /// v.push(420);
     ///
@@ -629,7 +611,7 @@ pub mod scratch {
     ///     // offset is reset to where it was before the scratch was created.
     ///     let scratch = unsafe { ScratchAllocator::new(&bump_allocator) };
     ///
-    ///     let mut w: AVec<u64, _> = AVec::new_in(&scratch);
+    ///     let mut w: Vec<u64, _> = Vec::new_in(&scratch);
     ///     w.push(21);
     ///     assert_eq!(w[0], 21);
     ///
@@ -741,7 +723,7 @@ pub mod scratch {
             // allocator should be soft_reset to after the scratch is dropped.
             let checkpoint_offset: usize;
             {
-                let mut v: AVec<usize, _> = AVec::with_capacity_in(4, &bump_alloc);
+                let mut v: Vec<usize, _> = Vec::with_capacity_in(4, &bump_alloc);
                 v.push(1);
                 v.push(2);
                 v.push(3);
@@ -752,7 +734,7 @@ pub mod scratch {
                 let mut scratch = unsafe { ScratchAllocator::new(&bump_alloc) };
                 checkpoint_offset = scratch.checkpoint;
                 {
-                    let mut w: AVec<usize, _> = AVec::with_capacity_in(8, &scratch);
+                    let mut w: Vec<usize, _> = Vec::with_capacity_in(8, &scratch);
                     w.push(11);
                     w.push(12);
                     w.push(13);
@@ -766,7 +748,7 @@ pub mod scratch {
                 assert_eq!(bump_alloc.get_offset(), scratch.checkpoint);
 
                 {
-                    let mut w: AVec<usize, _> = AVec::with_capacity_in(16, &scratch);
+                    let mut w: Vec<usize, _> = Vec::with_capacity_in(16, &scratch);
                     w.push(21);
                     w.push(22);
                     w.push(23);

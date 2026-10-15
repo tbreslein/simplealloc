@@ -1,4 +1,4 @@
-.PHONY: all test lint format doc msrv nightly package
+.PHONY: all test lint format doc msrv package
 
 all: lint format test doc msrv package
 
@@ -20,10 +20,7 @@ doc:
 	RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --no-default-features --features scratch
 
 msrv:
-	cargo +1.91.1 test
-
-nightly:
-	cargo +nightly test --features nightly
+	cargo +1.100 test
 
 package:
 	cargo package --allow-dirty --list

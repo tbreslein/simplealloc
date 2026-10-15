@@ -44,18 +44,12 @@ use crate::bump::BumpAllocator;
 /// collections can waste space in older regions until a reset.
 ///
 /// ```
-/// # #![cfg_attr(feature = "nightly", feature(allocator_api))]
 /// use smalloc::arena::ArenaAllocator;
-///
-/// #[cfg(not(feature = "nightly"))]
-/// type AVec<T, A> = allocator_api2::vec::Vec<T, A>;
-/// #[cfg(feature = "nightly")]
-/// type AVec<T, A> = std::vec::Vec<T, A>;
 ///
 /// let mut arena = ArenaAllocator::new().unwrap();
 ///
 /// {
-///     let mut v: AVec<u64, _> = AVec::new_in(&arena);
+///     let mut v: Vec<u64, _> = Vec::new_in(&arena);
 ///     v.push(42);
 ///     v.push(420);
 ///
@@ -489,7 +483,7 @@ mod tests {
         let mut arena = ArenaAllocator::new().unwrap();
 
         {
-            let mut v: AVec<u64, _> = AVec::new_in(&arena);
+            let mut v: Vec<u64, _> = Vec::new_in(&arena);
             v.extend([1, 2, 3, 4, 5]);
             assert_eq!(&v[..], &[1, 2, 3, 4, 5]);
         }
@@ -558,22 +552,16 @@ pub mod scratch {
     /// # Usage
     ///
     /// ```
-    /// # #![cfg_attr(feature = "nightly", feature(allocator_api))]
     /// use smalloc::arena::ArenaAllocator;
     /// use smalloc::arena::scratch::ScratchAllocator;
     ///
-    /// #[cfg(not(feature = "nightly"))]
-    /// type AVec<T, A> = allocator_api2::vec::Vec<T, A>;
-    /// #[cfg(feature = "nightly")]
-    /// type AVec<T, A> = std::vec::Vec<T, A>;
-    ///
     /// let arena = ArenaAllocator::new().unwrap();
-    /// let mut permanent: AVec<u64, _> = AVec::new_in(&arena);
+    /// let mut permanent: Vec<u64, _> = Vec::new_in(&arena);
     /// permanent.extend([42, 420]);
     ///
     /// {
     ///     let scratch = unsafe { ScratchAllocator::new(&arena) };
-    ///     let mut temporary: AVec<u64, _> = AVec::new_in(&scratch);
+    ///     let mut temporary: Vec<u64, _> = Vec::new_in(&scratch);
     ///     temporary.extend([1, 2, 3]);
     ///
     ///     assert_eq!(&temporary[..], &[1, 2, 3]);
@@ -711,7 +699,7 @@ pub mod scratch {
             // first put some long-lived data into the arena. this makes the
             // scratch checkpoint non-zero and proves that resetting a scratch
             // does not discard allocations that came before it.
-            let mut permanent: AVec<usize, _> = AVec::with_capacity_in(4, &arena);
+            let mut permanent: Vec<usize, _> = Vec::with_capacity_in(4, &arena);
             permanent.extend([1, 2, 3, 4]);
             let checkpoint_offset = arena.get_offset();
             assert!(checkpoint_offset > 0);
@@ -722,7 +710,7 @@ pub mod scratch {
             let first_allocation: *const usize;
             {
                 let scratch = unsafe { ScratchAllocator::new(&arena) };
-                let mut v: AVec<usize, _> = AVec::with_capacity_in(4, &scratch);
+                let mut v: Vec<usize, _> = Vec::with_capacity_in(4, &scratch);
                 v.extend([1, 2, 3, 4]);
                 first_allocation = v.as_ptr();
                 assert_eq!(&v[..], &[1, 2, 3, 4]);
@@ -732,7 +720,7 @@ pub mod scratch {
 
             {
                 let scratch = unsafe { ScratchAllocator::new(&arena) };
-                let mut v: AVec<usize, _> = AVec::with_capacity_in(4, &scratch);
+                let mut v: Vec<usize, _> = Vec::with_capacity_in(4, &scratch);
                 v.extend([11, 12, 13, 14]);
                 assert_eq!(v.as_ptr(), first_allocation);
                 assert_eq!(&v[..], &[11, 12, 13, 14]);
@@ -748,16 +736,16 @@ pub mod scratch {
             let second_large_allocation: *const u8;
             {
                 let scratch = unsafe { ScratchAllocator::new(&arena) };
-                let mut v: AVec<u8, _> =
-                    AVec::with_capacity_in(allocation_larger_than_first_region, &scratch);
+                let mut v: Vec<u8, _> =
+                    Vec::with_capacity_in(allocation_larger_than_first_region, &scratch);
                 v.push(42);
                 first_large_allocation = v.as_ptr();
 
                 // filling another, larger allocation grows a third region. it
                 // makes sure scratch reset walks all later regions rather than
                 // resetting only the first one after its checkpoint.
-                let mut w: AVec<u8, _> =
-                    AVec::with_capacity_in(allocation_larger_than_second_region, &scratch);
+                let mut w: Vec<u8, _> =
+                    Vec::with_capacity_in(allocation_larger_than_second_region, &scratch);
                 w.push(43);
                 second_large_allocation = w.as_ptr();
 
@@ -770,11 +758,11 @@ pub mod scratch {
 
             {
                 let scratch = unsafe { ScratchAllocator::new(&arena) };
-                let mut v: AVec<u8, _> =
-                    AVec::with_capacity_in(allocation_larger_than_first_region, &scratch);
+                let mut v: Vec<u8, _> =
+                    Vec::with_capacity_in(allocation_larger_than_first_region, &scratch);
                 v.push(84);
-                let mut w: AVec<u8, _> =
-                    AVec::with_capacity_in(allocation_larger_than_second_region, &scratch);
+                let mut w: Vec<u8, _> =
+                    Vec::with_capacity_in(allocation_larger_than_second_region, &scratch);
                 w.push(85);
 
                 // reusing both regions and their first allocations proves that

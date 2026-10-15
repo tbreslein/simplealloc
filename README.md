@@ -20,8 +20,7 @@ bookkeeping.
   dropped.
 
 all requested capacities are rounded up to complete operating-system memory
-pages. stable Rust uses `allocator-api2`; the `nightly` feature uses Rust's
-native allocator API instead.
+pages. smalloc requires Rust 1.100 and uses Rust's stable allocator API.
 
 ## reading the source
 
@@ -33,7 +32,6 @@ them in that order is probably the easiest way through the project.
 ## usage
 
 ```rust
-use allocator_api2::vec::Vec;
 use smalloc::bump::BumpAllocator;
 
 let mut allocator = BumpAllocator::new_with_pages(1).unwrap();
@@ -47,7 +45,7 @@ let mut allocator = BumpAllocator::new_with_pages(1).unwrap();
 allocator.reset();
 ```
 
-`Vec::new_in` is provided by `allocator_api2` on stable Rust. see the API
+see the API
 documentation for more examples, including the growable `ArenaAllocator` and
 the `scratch` feature.
 
@@ -66,7 +64,6 @@ even when the object header lives inside a `BumpAllocator` or
 inner collection with the same allocator:
 
 ```rust
-use allocator_api2::vec::Vec;
 use smalloc::bump::BumpAllocator;
 
 let allocator = BumpAllocator::new_with_pages(1).unwrap();
@@ -97,6 +94,3 @@ the API documentation can be run alongside the tests with:
 ```sh
 cargo test
 ```
-
-stable `--all-features` is expected to fail because the `nightly` feature enables
-unstable Rust APIs.
