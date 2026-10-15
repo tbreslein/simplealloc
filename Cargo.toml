@@ -13,6 +13,14 @@ winapi = { version = "0.3.9", features = ["memoryapi", "sysinfoapi"] }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.182"
 
+[dev-dependencies]
+criterion = "0.5"
+bumpalo = { version = "3", features = ["collections"] }
+
+[[bench]]
+name = "allocators"
+harness = false
+
 [features]
 scratch = []
 arena = []

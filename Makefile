@@ -1,4 +1,4 @@
-.PHONY: all test lint format doc msrv package
+.PHONY: all test lint format doc msrv bench package
 
 all: lint format test doc msrv package
 
@@ -21,6 +21,9 @@ doc:
 
 msrv:
 	cargo +1.100 test
+
+bench:
+	cargo bench
 
 package:
 	cargo package --allow-dirty --list
