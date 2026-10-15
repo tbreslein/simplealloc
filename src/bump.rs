@@ -147,6 +147,10 @@ unsafe impl Allocator for BumpAllocator {
         }
     }
 
+    /// # SAFETY
+    ///
+    /// the safety contract is inherited from [`Allocator::deallocate`];
+    /// this implementation is a deliberate no-op.
     unsafe fn deallocate(&self, _: NonNull<u8>, _: Layout) {
         // bump allocators cannot reclaim one allocation without also reclaiming
         // everything after it. reset or Drop therefore handles deallocation in
@@ -697,6 +701,10 @@ pub mod scratch {
             self.ref_allocator.allocate(layout)
         }
 
+        /// # SAFETY
+        ///
+        /// the safety contract is inherited from [`Allocator::deallocate`];
+        /// this implementation is a deliberate no-op.
         unsafe fn deallocate(&self, _: NonNull<u8>, _: Layout) {
             // individual deallocation remains a no-op. reset or Drop reclaims
             // all memory allocated after the checkpoint at once.

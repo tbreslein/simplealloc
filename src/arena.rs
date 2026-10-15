@@ -147,6 +147,10 @@ unsafe impl Allocator for ArenaAllocator {
         }
     }
 
+    /// # SAFETY
+    ///
+    /// the safety contract is inherited from [`Allocator::deallocate`]; this
+    /// implementation is a deliberate no-op.
     unsafe fn deallocate(&self, _: std::ptr::NonNull<u8>, _: std::alloc::Layout) {
         // individual allocations cannot be returned to an arena. the memory
         // becomes reusable only when a reset moves a region's bump pointer
@@ -535,7 +539,7 @@ pub mod scratch {
     /// next allocation. allocations made before the checkpoint remain
     /// untouched.
     ///
-    /// # Safety
+    /// # SAFETY
     ///
     /// the scratch constructor is unsafe because borrowing an arena through a
     /// shared reference does not prevent someone from allocating through the
@@ -596,7 +600,7 @@ pub mod scratch {
         ///
         /// constructing a scratch does not allocate any memory by itself.
         ///
-        /// # Safety
+        /// # SAFETY
         ///
         /// the scratch requires exclusive control of the backing arena's
         /// allocation cursor. while this scratch exists:
@@ -673,6 +677,10 @@ pub mod scratch {
             self.ref_allocator.allocate(layout)
         }
 
+        /// # SAFETY
+        ///
+        /// the safety contract is inherited from [`Allocator::deallocate`];
+        /// this implementation is a deliberate no-op.
         unsafe fn deallocate(&self, _: NonNull<u8>, _: Layout) {
             // just like the underlying arena, individual deallocation is a
             // no-op. reset or Drop reclaims all scratch allocations together.
