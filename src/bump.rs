@@ -138,12 +138,28 @@ fn round_capacity(capacity: usize, page_size: usize) -> Result<usize, AllocError
 
 unsafe impl Allocator for BumpAllocator {
     fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
-        // split allocation into a read-only bounds check and the actual pointer
-        // update. this makes sure the bump pointer is never moved by a failed
-        // allocation.
-        match self.try_calc_alignment_offset(layout) {
-            AlignmentResult::Offset(x) => unsafe { Ok(self.allocate_into_chunk(x, layout.size())) },
-            AlignmentResult::ChunkExhausted | AlignmentResult::Error => Err(AllocError),
+        // load the bump offset once and store it back after every check has
+        // passed, so a failed allocation never moves the bump pointer.
+        // in contrast, the arena uses `try_calc_alignment_offset` because it
+        // needs to decide whether to grow the arena or not, whereas the bump
+        // allocator just grows until it reaches its cap.
+        let size = layout.size();
+        let offset = unsafe { *self.inner.get() };
+        let addr = unsafe { self.base_ptr.add(offset) }.addr();
+
+        let start = offset.saturating_add(calc_additional_alignment_offset(addr, layout.align()));
+        let end = start.saturating_add(size);
+
+        if end == usize::MAX || end > self.capacity {
+            return Err(AllocError);
+        }
+
+        unsafe {
+            *self.inner.get() = end;
+            Ok(NonNull::slice_from_raw_parts(
+                NonNull::new_unchecked(self.base_ptr.add(start)),
+                size,
+            ))
         }
     }
 
