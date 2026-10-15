@@ -163,7 +163,7 @@ unsafe impl Allocator for BumpAllocator {
         }
     }
 
-    /// # SAFETY
+    /// # Safety
     ///
     /// the safety contract is inherited from [`Allocator::deallocate`];
     /// this implementation is a deliberate no-op.
@@ -329,10 +329,36 @@ impl SmallocAllocator for BumpAllocator {
         // optimize under the assumption that memory addresses are aligned,
         // meaning that the address of a memory chunk is an integer multiple of
         // the alignment of the data that lives in that chunk.
-        let additional_offset = calc_additional_alignment_offset(
-            unsafe { self.base_ptr.add(current_offset) }.addr(),
-            align,
-        );
+        //
+        // now we check whether the alignment is at most as large as a page.
+        // this very likely true in most scenarios, because you would need to
+        // deliberately write a type with enforced alignment bigger than a page
+        // to not fulfill this. maybe there are scenarios where this happens
+        // and/or is useful though, who knows lol
+        // either way, because it's so unlikely the branch predictor will blow
+        // through this branching. with that we calculate whatever additional
+        // offset we need to fulfill the alignment requirement.
+        //
+        // one important distinction between these two branches:
+        // the base pointer is always page aligned (because that's what
+        // mmap/VirtualAlloc do, they give you page-aligned memory), so for
+        // alignments up to the page size this equality holds:
+        // (base_ptr + offset) % align == offset % align
+        //
+        // only when the alignment is bigger than a page, do we need the base
+        // pointer to correctly calculate the additional alignment offset.
+        //
+        // fun fact: an older version of this library only had the else branch
+        // and that actually slowed down a benchmark with lots of arena growths
+        // down by about 10%; just this small additional add.
+        let additional_offset = if align <= PAGE_SIZE.get().copied().unwrap_or(0) {
+            calc_additional_alignment_offset(current_offset, align)
+        } else {
+            calc_additional_alignment_offset(
+                unsafe { self.base_ptr.add(current_offset) }.addr(),
+                align,
+            )
+        };
         let alloc_start_offset = current_offset.saturating_add(additional_offset);
         let alloc_end_offset = alloc_start_offset.saturating_add(size);
 
@@ -717,7 +743,7 @@ pub mod scratch {
             self.ref_allocator.allocate(layout)
         }
 
-        /// # SAFETY
+        /// # Safety
         ///
         /// the safety contract is inherited from [`Allocator::deallocate`];
         /// this implementation is a deliberate no-op.

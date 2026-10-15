@@ -147,7 +147,7 @@ unsafe impl Allocator for ArenaAllocator {
         }
     }
 
-    /// # SAFETY
+    /// # Safety
     ///
     /// the safety contract is inherited from [`Allocator::deallocate`]; this
     /// implementation is a deliberate no-op.
@@ -539,7 +539,7 @@ pub mod scratch {
     /// next allocation. allocations made before the checkpoint remain
     /// untouched.
     ///
-    /// # SAFETY
+    /// # Safety
     ///
     /// the scratch constructor is unsafe because borrowing an arena through a
     /// shared reference does not prevent someone from allocating through the
@@ -600,7 +600,7 @@ pub mod scratch {
         ///
         /// constructing a scratch does not allocate any memory by itself.
         ///
-        /// # SAFETY
+        /// # Safety
         ///
         /// the scratch requires exclusive control of the backing arena's
         /// allocation cursor. while this scratch exists:
@@ -677,7 +677,7 @@ pub mod scratch {
             self.ref_allocator.allocate(layout)
         }
 
-        /// # SAFETY
+        /// # Safety
         ///
         /// the safety contract is inherited from [`Allocator::deallocate`];
         /// this implementation is a deliberate no-op.

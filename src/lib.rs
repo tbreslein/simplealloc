@@ -193,7 +193,13 @@ fn calc_additional_alignment_offset(address: usize, alignment: usize) -> usize {
     // distance two that power of two, we just need the distance to whatever
     // power of two `align` is, so we can `&` those two numbers to extract just
     // that number.
-    (!address + 1) & (alignment - 1)
+    //
+    // all of that would give us this calculation for the additional offset:
+    // (!address + 1) & (alignment - 1)
+    //
+    // which we can make slightly safer with
+    address.wrapping_neg() & (alignment - 1)
+    // which doesn't panic on overflow
 }
 
 /// small function for testing purposes, to prepare and fill a vector alongside
