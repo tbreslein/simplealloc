@@ -163,6 +163,63 @@ unsafe impl Allocator for BumpAllocator {
         }
     }
 
+    /// Grow in place when this is the most recent allocation; otherwise
+    /// allocate a new block and copy, leaving the old bump allocation consumed.
+    unsafe fn grow(
+        &self,
+        ptr: NonNull<u8>,
+        old_layout: Layout,
+        new_layout: Layout,
+    ) -> Result<NonNull<[u8]>, AllocError> {
+        let offset = unsafe { *self.inner.get() };
+        let end = unsafe { ptr.as_ptr().add(old_layout.size()) };
+        let cursor = unsafe { self.base_ptr.add(offset) };
+
+        if end == cursor && ptr.as_ptr().addr().is_multiple_of(new_layout.align()) {
+            let new_end = offset
+                .checked_add(new_layout.size() - old_layout.size())
+                .filter(|&end| end <= self.capacity)
+                .ok_or(AllocError)?;
+            unsafe {
+                *self.inner.get() = new_end;
+                return Ok(NonNull::slice_from_raw_parts(ptr, new_layout.size()));
+            }
+        }
+
+        let new_ptr = self.allocate(new_layout)?;
+        unsafe {
+            std::ptr::copy_nonoverlapping(ptr.as_ptr(), new_ptr.as_ptr().cast(), old_layout.size());
+        }
+        Ok(new_ptr)
+    }
+
+    /// Shrink the most recent allocation in place; older allocations retain
+    /// the default allocate-and-copy behavior.
+    unsafe fn shrink(
+        &self,
+        ptr: NonNull<u8>,
+        old_layout: Layout,
+        new_layout: Layout,
+    ) -> Result<NonNull<[u8]>, AllocError> {
+        let offset = unsafe { *self.inner.get() };
+        let end = unsafe { ptr.as_ptr().add(old_layout.size()) };
+        let cursor = unsafe { self.base_ptr.add(offset) };
+
+        if end == cursor && ptr.as_ptr().addr().is_multiple_of(new_layout.align()) {
+            let new_end = offset - (old_layout.size() - new_layout.size());
+            unsafe {
+                *self.inner.get() = new_end;
+                return Ok(NonNull::slice_from_raw_parts(ptr, new_layout.size()));
+            }
+        }
+
+        let new_ptr = self.allocate(new_layout)?;
+        unsafe {
+            std::ptr::copy_nonoverlapping(ptr.as_ptr(), new_ptr.as_ptr().cast(), new_layout.size());
+        }
+        Ok(new_ptr)
+    }
+
     /// # Safety
     ///
     /// the safety contract is inherited from [`Allocator::deallocate`];
@@ -174,10 +231,9 @@ unsafe impl Allocator for BumpAllocator {
     }
 }
 
-// `Allocator::grow`, `grow_zeroed`, and `shrink` use the default
-// implementations, which allocate a new block and copy the old data. this is
-// sound for a monotonic allocator but not optimal; callers who know they have a
-// bump allocator should prefer `reset` for bulk reclamation.
+// `grow_zeroed` uses the trait default, which delegates to `grow` and zeros the
+// added bytes. `grow` and `shrink` can adjust the cursor in place when the
+// allocation is last; moving an older allocation still consumes fresh space.
 
 impl BumpAllocator {
     /// Builds a new bump allocator allocating the given number of memory pages.
@@ -557,6 +613,73 @@ mod tests {
 
         assert!(result.is_err());
         assert_eq!(allocator.get_offset(), offset_before_failed_allocation);
+    }
+
+    #[test]
+    fn grow_and_shrink_last_allocation_in_place() {
+        let allocator = BumpAllocator::new_with_bytes(128).unwrap();
+        let old_layout = Layout::from_size_align(16, 8).unwrap();
+        let grown_layout = Layout::from_size_align(32, 8).unwrap();
+        let shrunk_layout = Layout::from_size_align(8, 8).unwrap();
+
+        let allocation = allocator.allocate(old_layout).unwrap();
+        let ptr = allocation.cast::<u8>();
+        unsafe {
+            for i in 0..old_layout.size() {
+                ptr.as_ptr().add(i).write(i as u8 + 1);
+            }
+        }
+
+        let offset_before = allocator.get_offset();
+        let grown = unsafe { allocator.grow(ptr, old_layout, grown_layout) }.unwrap();
+        assert_eq!(grown.cast::<u8>(), ptr);
+        assert_eq!(allocator.get_offset(), offset_before + 16);
+        unsafe {
+            for i in 0..old_layout.size() {
+                assert_eq!(ptr.as_ptr().add(i).read(), i as u8 + 1);
+            }
+        }
+
+        let shrunk = unsafe { allocator.shrink(ptr, grown_layout, shrunk_layout) }.unwrap();
+        assert_eq!(shrunk.cast::<u8>(), ptr);
+        assert_eq!(allocator.get_offset(), offset_before - 8);
+        unsafe {
+            for i in 0..shrunk_layout.size() {
+                assert_eq!(ptr.as_ptr().add(i).read(), i as u8 + 1);
+            }
+        }
+    }
+
+    #[test]
+    fn grow_non_last_allocation_moves_and_copies() {
+        let allocator = BumpAllocator::new_with_bytes(128).unwrap();
+        let layout = Layout::from_size_align(8, 8).unwrap();
+        let first = allocator.allocate(layout).unwrap().cast::<u8>();
+        unsafe { first.as_ptr().write_bytes(0x5a, layout.size()) };
+        let _blocker = allocator.allocate(layout).unwrap();
+
+        let grown_layout = Layout::from_size_align(16, 8).unwrap();
+        let grown = unsafe { allocator.grow(first, layout, grown_layout) }.unwrap();
+        assert_ne!(grown.cast::<u8>(), first);
+        unsafe {
+            assert!(
+                std::slice::from_raw_parts(grown.cast::<u8>().as_ptr(), 8)
+                    .iter()
+                    .all(|&byte| byte == 0x5a)
+            );
+        }
+    }
+
+    #[test]
+    fn failed_in_place_grow_does_not_advance_cursor() {
+        let allocator = BumpAllocator::new_with_bytes(16).unwrap();
+        let old_layout = Layout::from_size_align(8, 8).unwrap();
+        let ptr = allocator.allocate(old_layout).unwrap().cast::<u8>();
+        let offset_before = allocator.get_offset();
+        let too_large = Layout::from_size_align(allocator.get_capacity() + 1, 8).unwrap();
+
+        assert!(unsafe { allocator.grow(ptr, old_layout, too_large) }.is_err());
+        assert_eq!(allocator.get_offset(), offset_before);
     }
 
     #[test]
