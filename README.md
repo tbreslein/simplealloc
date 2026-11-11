@@ -1,4 +1,4 @@
-# smalloc
+# simplealloc
 
 small Rust library providing custom allocators.
 
@@ -20,7 +20,7 @@ bookkeeping.
   dropped.
 
 all requested capacities are rounded up to complete operating-system memory
-pages. smalloc requires Rust 1.100 and uses Rust's stable allocator API.
+pages. simplealloc requires Rust 1.100 and uses Rust's stable allocator API.
 
 ## reading the source
 
@@ -32,7 +32,7 @@ them in that order is probably the easiest way through the project.
 ## usage
 
 ```rust
-use smalloc::bump::BumpAllocator;
+use simplealloc::bump::BumpAllocator;
 
 let mut allocator = BumpAllocator::new_with_pages(1).unwrap();
 
@@ -64,7 +64,7 @@ even when the object header lives inside a `BumpAllocator` or
 inner collection with the same allocator:
 
 ```rust
-use smalloc::bump::BumpAllocator;
+use simplealloc::bump::BumpAllocator;
 
 let allocator = BumpAllocator::new_with_pages(1).unwrap();
 

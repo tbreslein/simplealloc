@@ -1,11 +1,11 @@
 [package]
-name = "smalloc"
+name = "simplealloc"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
 description = "small allocators for learning how Rust's allocator API fits together"
 license = "MIT"
-repository = "https://codeberg.org/tbreslein/smalloc"
+repository = "https://codeberg.org/tbreslein/simplealloc"
 
 [target.'cfg(windows)'.dependencies]
 winapi = { version = "0.3.9", features = ["memoryapi", "sysinfoapi"] }

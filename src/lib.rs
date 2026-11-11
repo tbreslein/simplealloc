@@ -1,4 +1,4 @@
-/* smalloc/lib.rs
+/* simplealloc/lib.rs
  * Version: v0.1.0
  *
  * Copyright © 2026 Tommy Breslein <https://www.codeberg.org/tbreslein>
@@ -19,7 +19,7 @@
 //! its backing storage. the `scratch` feature adds scoped checkpoints which
 //! automatically reset when they are dropped.
 //!
-//! smalloc targets Rust 1.100 and uses the stable allocator API from
+//! simplealloc targets Rust 1.100 and uses the stable allocator API from
 //! [`std::alloc`]: the [`Allocator`] trait and allocator-aware collections
 //! such as [`Vec::new_in`].
 //!
@@ -67,7 +67,7 @@ pub mod bump;
 static PAGE_SIZE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
 
 #[cfg(not(any(unix, windows)))]
-compile_error!("smalloc only supports Unix and Windows targets");
+compile_error!("simplealloc only supports Unix and Windows targets");
 
 /// return the operating system's memory page size in bytes, or [AllocError] if unavailable.
 fn get_page_size() -> Result<usize, AllocError> {

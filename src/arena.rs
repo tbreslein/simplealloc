@@ -1,4 +1,4 @@
-/* smalloc/arena.rs
+/* simplealloc/arena.rs
  * Version: v0.1.0
  *
  * Copyright © 2026 Tommy Breslein <https://www.codeberg.org/tbreslein>
@@ -44,7 +44,7 @@ use crate::bump::BumpAllocator;
 /// collections can waste space in older regions until a reset.
 ///
 /// ```
-/// use smalloc::arena::ArenaAllocator;
+/// use simplealloc::arena::ArenaAllocator;
 ///
 /// let mut arena = ArenaAllocator::new().unwrap();
 ///
@@ -556,8 +556,8 @@ pub mod scratch {
     /// # Usage
     ///
     /// ```
-    /// use smalloc::arena::ArenaAllocator;
-    /// use smalloc::arena::scratch::ScratchAllocator;
+    /// use simplealloc::arena::ArenaAllocator;
+    /// use simplealloc::arena::scratch::ScratchAllocator;
     ///
     /// let arena = ArenaAllocator::new().unwrap();
     /// let mut permanent: Vec<u64, _> = Vec::new_in(&arena);

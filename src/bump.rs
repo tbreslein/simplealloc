@@ -1,4 +1,4 @@
-/* smalloc/bump.rs
+/* simplealloc/bump.rs
  * Version: v0.1.0
  *
  * Copyright © 2026 Tommy Breslein <https://www.codeberg.org/tbreslein>
@@ -11,7 +11,7 @@ use std::{alloc::Layout, cell::UnsafeCell, ptr::NonNull};
 /// A linear bump allocator with a fixed runtime-size.
 ///
 /// ```
-/// use smalloc::bump::BumpAllocator;
+/// use simplealloc::bump::BumpAllocator;
 ///
 /// // Construct a new BumpAllocator with a capacity of at least 32 bytes.
 /// // NOTE: the allocated memory is always rounded up to a full memory page.
@@ -51,7 +51,7 @@ use std::{alloc::Layout, cell::UnsafeCell, ptr::NonNull};
 /// Speaking of resets, here is an example for how to use that!
 ///
 /// ```
-/// use smalloc::bump::BumpAllocator;
+/// use simplealloc::bump::BumpAllocator;
 ///
 /// // if you want to be able to reset the allocator, you need to mark it
 /// // mutable, which means that any allocations into this allocator need to
@@ -760,8 +760,8 @@ pub mod scratch {
     /// # Usage
     ///
     /// ```
-    /// use smalloc::bump::BumpAllocator;
-    /// use smalloc::bump::scratch::ScratchAllocator;
+    /// use simplealloc::bump::BumpAllocator;
+    /// use simplealloc::bump::scratch::ScratchAllocator;
     ///
     /// // Construct a new BumpAllocator with 2 memory pages of capacity
     /// let bump_allocator = BumpAllocator::new_with_pages(2).unwrap();

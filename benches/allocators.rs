@@ -1,4 +1,4 @@
-/* smalloc/benches/allocators.rs
+/* simplealloc/benches/allocators.rs
  *
  * Copyright © 2026 Tommy Breslein <https://www.codeberg.org/tbreslein>
  * SPDX-License-Identifier: MIT
@@ -11,9 +11,9 @@
 //! - `raw_alloc`: the pure bump fast path, one `Layout` at a time
 //! - `vec_fill`: pushing into an allocator-backed `Vec` (pre-reserved, so no
 //!   reallocation noise)
-//! - `growth`: allocating past the initial capacity, comparing smalloc's
+//! - `growth`: allocating past the initial capacity, comparing simplealloc's
 //!   doubling regions against bumpalo's chunk growth
-//! - `scratch_vs_reset`: reclaiming temporary allocations. smalloc's scratch
+//! - `scratch_vs_reset`: reclaiming temporary allocations. simplealloc's scratch
 //!   rolls back to a checkpoint; bumpalo 3 has no checkpoint API, so its side
 //!   resets the complete bump instead
 //!
@@ -25,9 +25,9 @@ use std::alloc::{Allocator, Layout};
 
 use bumpalo::Bump;
 use criterion::{Criterion, black_box, criterion_group, criterion_main};
-use smalloc::arena::ArenaAllocator;
-use smalloc::bump::BumpAllocator;
-use smalloc::bump::scratch::ScratchAllocator;
+use simplealloc::arena::ArenaAllocator;
+use simplealloc::bump::BumpAllocator;
+use simplealloc::bump::scratch::ScratchAllocator;
 
 /// items pushed or blocks allocated per measured iteration.
 const N: usize = 10_000;
@@ -43,7 +43,7 @@ fn raw_alloc(c: &mut Criterion) {
     let mut group = c.benchmark_group("raw_alloc");
     let layout = Layout::new::<u64>();
 
-    group.bench_function("smalloc", |b| {
+    group.bench_function("simplealloc", |b| {
         let mut alloc = BumpAllocator::new_with_bytes(N * 8 + 64).unwrap();
         b.iter(|| {
             for _ in 0..N {
@@ -72,7 +72,7 @@ fn vec_fill(c: &mut Criterion) {
     // delta between the two entries is the allocator's share.
     let mut group = c.benchmark_group("vec_fill");
 
-    group.bench_function("smalloc", |b| {
+    group.bench_function("simplealloc", |b| {
         let mut alloc = BumpAllocator::new_with_bytes(N * 8 + 64).unwrap();
         b.iter(|| {
             {
@@ -106,7 +106,7 @@ fn vec_fill(c: &mut Criterion) {
 fn growth(c: &mut Criterion) {
     let mut group = c.benchmark_group("growth");
 
-    group.bench_function("smalloc_arena", |b| {
+    group.bench_function("simplealloc_arena", |b| {
         let mut arena = ArenaAllocator::new().unwrap();
         b.iter(|| {
             for _ in 0..GROWTH_BLOCKS {
@@ -132,7 +132,7 @@ fn growth(c: &mut Criterion) {
 fn scratch_vs_reset(c: &mut Criterion) {
     let mut group = c.benchmark_group("scratch_vs_reset");
 
-    group.bench_function("smalloc_scratch", |b| {
+    group.bench_function("simplealloc_scratch", |b| {
         let alloc = BumpAllocator::new_with_bytes(N * 8 + 64).unwrap();
         b.iter(|| {
             // SAFETY: no other allocation happens through `alloc` while the
