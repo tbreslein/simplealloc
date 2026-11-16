@@ -7,6 +7,9 @@ description = "small allocators for learning how Rust's allocator API fits toget
 license = "MIT"
 repository = "https://codeberg.org/tbreslein/simplealloc"
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(miri)"] }
+
 [target.'cfg(windows)'.dependencies]
 winapi = { version = "0.3.9", features = ["memoryapi", "sysinfoapi"] }
 

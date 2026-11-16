@@ -73,12 +73,13 @@ compile_error!("simplealloc only supports Unix and Windows targets");
 fn get_page_size() -> Result<usize, AllocError> {
     #[cfg(unix)]
     {
-        #[cfg(target_os = "macos")]
+        #[cfg(all(target_os = "macos", not(miri)))]
         {
             Ok(*PAGE_SIZE.get_or_init(|| unsafe { libc::vm_page_size }))
         }
 
-        #[cfg(not(target_os = "macos"))]
+        // miri can't read the vm_page_size extern static; sysconf works there
+        #[cfg(any(not(target_os = "macos"), miri))]
         {
             if let Some(&page_size) = PAGE_SIZE.get() {
                 return Ok(page_size);
