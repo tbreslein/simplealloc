@@ -31,7 +31,7 @@
             packages = with pkgs; [
               openssl
               pkg-config
-              (pkgs.rust-bin.beta.latest.minimal.override {
+              (pkgs.rust-bin.stable."1.100.0".minimal.override {
                 extensions = [
                   "rust-src"
                   "rust-analyzer"
