@@ -19,9 +19,6 @@ doc:
 	RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --no-default-features --features arena
 	RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --no-default-features --features scratch
 
-msrv:
-	cargo +1.100 test
-
 # in the nix shell NIGHTLY_CARGO points at the nightly toolchain; its bin dir
 # must lead PATH so cargo-miri resolves next to it instead of a rustup proxy.
 # outside nix, fall back to a rustup-managed nightly.
