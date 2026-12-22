@@ -1,11 +1,12 @@
 [package]
 name = "simplealloc"
+authors = ["Tommy Breslein <tangled.org/tbreslein.tngl.sh>"]
 version = "1.0.0"
 edition = "2024"
 rust-version = "1.100"
 description = "small allocators for learning how Rust's allocator API fits together"
 license = "MIT"
-repository = "https://codeberg.org/tbreslein/simplealloc"
+repository = "https://tangled.org/tbreslein.tngl.sh/simplealloc"
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(miri)"] }
